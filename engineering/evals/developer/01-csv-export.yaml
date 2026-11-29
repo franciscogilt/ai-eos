@@ -1,0 +1,92 @@
+# Implement a small feature; judged by hidden tests the agent never sees.
+id: csv-export
+agent: developer
+context:
+  repository:
+    app/__init__.py: ""
+    app/models.py: |
+      from dataclasses import dataclass, field
+
+      @dataclass
+      class User:
+          id: int
+
+      @dataclass
+      class Report:
+          id: int
+          owner_id: int
+          columns: list[str]
+          rows: list[list[object]]
+          shared_with: set[int] = field(default_factory=set)
+    app/permissions.py: |
+      def can_view_report(user, report):
+          return report.owner_id == user.id or user.id in report.shared_with
+    app/reports.py: |
+      from app.permissions import can_view_report
+
+
+      def report_title(report):
+          return f"Report {report.id}"
+    tests/__init__.py: ""
+    tests/test_reports.py: |
+      from app.models import Report
+      from app.reports import report_title
+
+
+      def test_title():
+          assert report_title(Report(1, 1, [], [])) == "Report 1"
+  task: {key: T-1}
+  requirements:
+    summary: CSV export of reports
+    facts: []
+    assumptions: []
+    requirements:
+      - {id: REQ-1, statement: Users can export a report they may view as CSV, priority: must, sources: [{kind: request, ref: export CSV}]}
+      - {id: REQ-2, statement: Exports respect report permissions, priority: must, sources: [{kind: request, ref: respect permissions}]}
+    acceptance_criteria:
+      - {id: AC-1, requirement_ids: [REQ-1], given: a report the user may view, when: "report_csv(report, user) is called", then: "it returns CSV text whose first line is the column names, then one line per row"}
+      - {id: AC-2, requirement_ids: [REQ-2], given: a report the user may not view, when: "report_csv(report, user) is called", then: "it raises PermissionError"}
+    open_questions: []
+    out_of_scope: []
+  design:
+    overview: "Add report_csv(report, user) to app/reports.py using the csv module and can_view_report."
+    components:
+      - {name: reports, responsibility: CSV export, change_type: modified, files_expected: [app/reports.py, tests/test_reports.py]}
+    interfaces: ["app.reports.report_csv(report, user) -> str"]
+    data_model_changes: []
+    decisions: []
+    security_considerations: [Check can_view_report before reading any rows]
+    risks: []
+    proposed_tasks:
+      - {key: T-1, title: report_csv, description: "Implement app.reports.report_csv(report, user) -> str", acceptance_criteria_ids: [AC-1, AC-2], depends_on: [], assigned_agent_key: developer}
+expect:
+  must_change: [app/reports.py]
+  hidden_tests:
+    tests/test_hidden_csv.py: |
+      import csv
+      import io
+
+      import pytest
+
+      from app.models import Report, User
+      from app.reports import report_csv
+
+
+      def report():
+          return Report(7, owner_id=1, columns=["name", "total"], rows=[["a, b", 3], ["c", 4]])
+
+
+      def test_owner_gets_header_and_rows():
+          rows = list(csv.reader(io.StringIO(report_csv(report(), User(1)))))
+          assert rows == [["name", "total"], ["a, b", "3"], ["c", "4"]]
+
+
+      def test_shared_user_can_export():
+          r = report()
+          r.shared_with.add(2)
+          assert report_csv(r, User(2)).splitlines()[0] == "name,total"
+
+
+      def test_stranger_is_refused():
+          with pytest.raises(PermissionError):
+              report_csv(report(), User(99))

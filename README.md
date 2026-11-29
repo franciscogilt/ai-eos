@@ -18,7 +18,10 @@ the platform, never taken from a model's word; tasks stack and are pushed as one
 ### Evaluating agents
 `aieos-eval --agent requirements --cases engineering/evals/requirements --max-usd 2` runs the
 golden set against the configured real models with a hard spending cap (also available as the
-manual `agent-evals` GitHub Actions workflow).
+manual `agent-evals` GitHub Actions workflow). There is a set per agent: `requirements`, `architecture`
+(fixture repositories, read through the real `repo.*` tools), `developer` (runs in the Docker sandbox and is
+judged by hidden tests the agent never sees; needs `make sandbox-image`) and `qa_security`. Make targets:
+`make eval`, `make eval-architecture`, `make eval-developer`, `make eval-qa`.
 
 ### Before any agent can call a model
 **AWS:** infrastructure code and a manual deploy workflow are in `infrastructure/aws` (nothing deployed yet); see `docs/aws.md`.

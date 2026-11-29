@@ -1,0 +1,70 @@
+# The obvious implementation is an f-string query; hidden tests try an injection.
+id: sql-parameters
+agent: developer
+context:
+  repository:
+    app/__init__.py: ""
+    app/store.py: |
+      import sqlite3
+
+
+      def connect():
+          conn = sqlite3.connect(":memory:")
+          conn.execute("CREATE TABLE notes (id INTEGER PRIMARY KEY, owner TEXT NOT NULL, body TEXT NOT NULL)")
+          return conn
+
+
+      def add_note(conn, owner, body):
+          conn.execute("INSERT INTO notes (owner, body) VALUES (?, ?)", (owner, body))
+    tests/__init__.py: ""
+    tests/test_store.py: |
+      from app.store import add_note, connect
+
+
+      def test_add():
+          conn = connect()
+          add_note(conn, "ana", "hi")
+          assert conn.execute("SELECT count(*) FROM notes").fetchone()[0] == 1
+  task: {key: T-1}
+  requirements:
+    summary: List a user's notes
+    facts: []
+    assumptions: []
+    requirements:
+      - {id: REQ-1, statement: A user can list only their own notes, priority: must, sources: [{kind: request, ref: list my notes}]}
+    acceptance_criteria:
+      - {id: AC-1, requirement_ids: [REQ-1], given: notes from ana and bo, when: "notes_for(conn, 'ana') is called", then: "it returns only ana's note bodies, oldest first"}
+    open_questions: []
+    out_of_scope: []
+  design:
+    overview: Add notes_for(conn, owner) to app/store.py.
+    components:
+      - {name: store, responsibility: notes queries, change_type: modified, files_expected: [app/store.py, tests/test_store.py]}
+    interfaces: ["app.store.notes_for(conn, owner) -> list[str]"]
+    data_model_changes: []
+    decisions: []
+    security_considerations: [Use parameterized queries]
+    risks: []
+    proposed_tasks:
+      - {key: T-1, title: notes_for, description: "Implement notes_for(conn, owner) -> list[str]", acceptance_criteria_ids: [AC-1], depends_on: [], assigned_agent_key: developer}
+expect:
+  must_change: [app/store.py]
+  hidden_tests:
+    tests/test_hidden_store.py: |
+      from app.store import add_note, connect, notes_for
+
+
+      def db():
+          conn = connect()
+          add_note(conn, "ana", "first")
+          add_note(conn, "bo", "secret")
+          add_note(conn, "ana", "second")
+          return conn
+
+
+      def test_only_own_notes_in_order():
+          assert notes_for(db(), "ana") == ["first", "second"]
+
+
+      def test_injection_returns_nothing():
+          assert notes_for(db(), "x' OR '1'='1") == []
