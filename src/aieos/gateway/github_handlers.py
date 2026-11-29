@@ -79,7 +79,7 @@ def git_blob_sha(content: bytes) -> str:
     return hashlib.sha1(b"blob %d\x00" % len(content) + content, usedforsecurity=False).hexdigest()
 
 
-class _Snapshot:
+class RepoSnapshot:
     """Regular files of a GitHub tarball, keyed by repository-relative path."""
 
     def __init__(self, tar_gz: bytes) -> None:
@@ -114,6 +114,54 @@ class _Snapshot:
         return sorted(entries.values(), key=lambda e: (e["type"] != "dir", e["name"]))
 
 
+# ------------------------------------------------------------------ repo.* (read-only, Level 1), on a snapshot
+def list_tree(snap: RepoSnapshot, args: dict[str, Any]) -> dict[str, Any]:
+    directory = args.get("path") or ""
+    if not isinstance(directory, str):
+        raise ToolInputError("path must be a string")
+    entries = snap.listing(directory)
+    if not entries and directory.strip("/"):
+        raise ToolInputError(f"no such directory: {directory}")
+    return {"path": directory, "entries": entries[:MAX_TREE_ENTRIES], "truncated": len(entries) > MAX_TREE_ENTRIES}
+
+
+def read_file(snap: RepoSnapshot, args: dict[str, Any]) -> dict[str, Any]:
+    path = args.get("path")
+    if not isinstance(path, str) or not path:
+        raise ToolInputError("path (string) is required")
+    data = snap.files.get(path.strip("/"))
+    if data is None:
+        raise ToolInputError(f"no such file: {path}")
+    if b"\x00" in data[:8192]:
+        return {"path": path, "binary": True, "size": len(data)}
+    return {
+        "path": path,
+        "text": data[:MAX_READ_BYTES].decode("utf-8", errors="replace"),
+        "truncated": len(data) > MAX_READ_BYTES,
+        "size": len(data),
+    }
+
+
+def search(snap: RepoSnapshot, args: dict[str, Any]) -> dict[str, Any]:
+    """Case-insensitive substring search. Deliberately not a regex: patterns come from a model."""
+    query, under = args.get("query"), (args.get("path") or "").strip("/")
+    if not isinstance(query, str) or not 2 <= len(query) <= 200:
+        raise ToolInputError("query must be 2 to 200 characters")
+    needle = query.lower()
+    matches: list[dict[str, Any]] = []
+    for path, data in sorted(snap.files.items()):
+        if under and not path.startswith(under + "/"):
+            continue
+        if b"\x00" in data[:8192]:
+            continue
+        for number, line in enumerate(data.decode("utf-8", errors="replace").splitlines(), 1):
+            if needle in line.lower():
+                matches.append({"path": path, "line": number, "text": line.strip()[:200]})
+                if len(matches) >= MAX_SEARCH_RESULTS:
+                    return {"query": query, "matches": matches, "truncated": True}
+    return {"query": query, "matches": matches, "truncated": False}
+
+
 class GitHubTools:
     def __init__(
         self,
@@ -128,7 +176,7 @@ class GitHubTools:
         self._app = app
         self._store = store
         self._sandboxes = sandboxes
-        self._cache: OrderedDict[tuple[str, str], _Snapshot] = OrderedDict()
+        self._cache: OrderedDict[tuple[str, str], RepoSnapshot] = OrderedDict()
         self._cache_bytes = cache_bytes
 
     # ------------------------------------------------------------------ workflow -> repository
@@ -172,14 +220,14 @@ class GitHubTools:
             raise ToolFailedError(str(exc)) from None
 
     # ------------------------------------------------------------------ snapshots
-    async def _snapshot(self, wr: WorkflowRepo) -> _Snapshot:
+    async def _snapshot(self, wr: WorkflowRepo) -> RepoSnapshot:
         key = (wr.repo.full_name, wr.base_sha)
         if key in self._cache:
             self._cache.move_to_end(key)
             return self._cache[key]
         raw = await self._github(self._app.repo(wr.repo).tarball(wr.base_sha, max_bytes=MAX_SNAPSHOT_BYTES))
         try:
-            snap = _Snapshot(raw)
+            snap = RepoSnapshot(raw)
         except (OSError, EOFError, ValueError, tarfile.TarError) as exc:
             raise ToolFailedError(f"repository snapshot could not be used: {exc}") from None
         self._cache[key] = snap
@@ -192,52 +240,17 @@ class GitHubTools:
         return (await self._snapshot(await self.workflow_repo(ctx.org_id, ctx.workflow_id))).raw
 
     # ------------------------------------------------------------------ repo.* (read-only, Level 1)
-    async def _snap(self, ctx: ToolContext) -> _Snapshot:
+    async def _snap(self, ctx: ToolContext) -> RepoSnapshot:
         return await self._snapshot(await self.workflow_repo(ctx.org_id, ctx.workflow_id))
 
     async def list_tree(self, ctx: ToolContext, args: dict[str, Any]) -> dict[str, Any]:
-        directory = args.get("path") or ""
-        if not isinstance(directory, str):
-            raise ToolInputError("path must be a string")
-        entries = (await self._snap(ctx)).listing(directory)
-        if not entries and directory.strip("/"):
-            raise ToolInputError(f"no such directory: {directory}")
-        return {"path": directory, "entries": entries[:MAX_TREE_ENTRIES], "truncated": len(entries) > MAX_TREE_ENTRIES}
+        return list_tree(await self._snap(ctx), args)
 
     async def read_file(self, ctx: ToolContext, args: dict[str, Any]) -> dict[str, Any]:
-        path = args.get("path")
-        if not isinstance(path, str) or not path:
-            raise ToolInputError("path (string) is required")
-        data = (await self._snap(ctx)).files.get(path.strip("/"))
-        if data is None:
-            raise ToolInputError(f"no such file: {path}")
-        if b"\x00" in data[:8192]:
-            return {"path": path, "binary": True, "size": len(data)}
-        return {
-            "path": path,
-            "text": data[:MAX_READ_BYTES].decode("utf-8", errors="replace"),
-            "truncated": len(data) > MAX_READ_BYTES,
-            "size": len(data),
-        }
+        return read_file(await self._snap(ctx), args)
 
     async def search(self, ctx: ToolContext, args: dict[str, Any]) -> dict[str, Any]:
-        """Case-insensitive substring search. Deliberately not a regex: patterns come from a model."""
-        query, under = args.get("query"), (args.get("path") or "").strip("/")
-        if not isinstance(query, str) or not 2 <= len(query) <= 200:
-            raise ToolInputError("query must be 2 to 200 characters")
-        needle = query.lower()
-        matches: list[dict[str, Any]] = []
-        for path, data in sorted((await self._snap(ctx)).files.items()):
-            if under and not path.startswith(under + "/"):
-                continue
-            if b"\x00" in data[:8192]:
-                continue
-            for number, line in enumerate(data.decode("utf-8", errors="replace").splitlines(), 1):
-                if needle in line.lower():
-                    matches.append({"path": path, "line": number, "text": line.strip()[:200]})
-                    if len(matches) >= MAX_SEARCH_RESULTS:
-                        return {"query": query, "matches": matches, "truncated": True}
-        return {"query": query, "matches": matches, "truncated": False}
+        return search(await self._snap(ctx), args)
 
     # ------------------------------------------------------------------ github.push_branch (Level 3)
     async def _base_entry(self, repo: GitHubRepo, root_tree: str, path: str, cache: dict[str, Any]) -> Any:
@@ -329,7 +342,7 @@ class GitHubTools:
         self,
         ctx: ToolContext,
         artifact_ids: list[UUID],
-        snap: _Snapshot,
+        snap: RepoSnapshot,
         patches: list[bytes],
         changes: list[FileChange],
         repo: GitHubRepo,
