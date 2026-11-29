@@ -46,6 +46,30 @@ from aieos_infra.config import EnvConfig
 DB_NAME = "aieos"
 SANDBOX_IMAGE_TAG = "latest"  # the deploy workflow passes an immutable tag via the image_tag context
 
+# Pinned: >= v0.34 is needed for X-Ray to accept W3C trace ids. Update deliberately.
+ADOT_COLLECTOR_IMAGE = "public.ecr.aws/aws-observability/aws-otel-collector:v0.49.0"
+OTLP_HTTP_PORT = 4318
+# Listens on loopback only (no other task can send to it). Indexed attributes become searchable
+# X-Ray annotations. Spans hold no prompts or tool content (see docs/observability.md).
+COLLECTOR_CONFIG = f"""
+receivers:
+  otlp:
+    protocols:
+      http:
+        endpoint: 127.0.0.1:{OTLP_HTTP_PORT}
+processors:
+  batch: {{}}
+exporters:
+  awsxray:
+    indexed_attributes: [aieos.workflow_id, aieos.org_id, aieos.agent_run_id, gen_ai.agent.name]
+service:
+  pipelines:
+    traces:
+      receivers: [otlp]
+      processors: [batch]
+      exporters: [awsxray]
+"""
+
 
 class AieosStack(Stack):
     def __init__(
@@ -201,6 +225,7 @@ class AieosStack(Stack):
         )
 
         common_env = {
+            **({"OTEL_EXPORTER_OTLP_ENDPOINT": f"http://127.0.0.1:{OTLP_HTTP_PORT}"} if cfg.tracing else {}),
             "ENVIRONMENT": cfg.name,
             "LOG_JSON": "true",
             "OIDC_ISSUER": cfg.oidc_issuer,
@@ -247,7 +272,7 @@ class AieosStack(Stack):
             task_image_options=ecs_patterns.ApplicationLoadBalancedTaskImageOptions(
                 image=platform_image,
                 container_port=8000,
-                environment={**common_env, "OTEL_SERVICE_NAME": "aieos-api"},
+                environment={**common_env, **_ui_env(cfg), "OTEL_SERVICE_NAME": "aieos-api"},
                 secrets=runtime_secrets,
                 log_driver=ecs.LogDrivers.aws_logs(stream_prefix="api", log_group=self.log_group),
             ),
@@ -257,6 +282,7 @@ class AieosStack(Stack):
         api.target_group.configure_health_check(path="/healthz", healthy_http_codes="200")
         api.load_balancer.set_attribute("routing.http.drop_invalid_header_fields.enabled", "true")
         self.bucket.grant_read(api.task_definition.task_role)  # downloads via presigned URLs
+        self._collector(api.task_definition, cfg, "api")
         self._db_access(api.service.connections)
         self.api = api
 
@@ -272,6 +298,7 @@ class AieosStack(Stack):
             logging=ecs.LogDrivers.aws_logs(stream_prefix="agents", log_group=self.log_group),
             readonly_root_filesystem=True,
         )
+        self._collector(agents_td, cfg, "agents")
         self.agents = ecs.FargateService(
             self,
             "Agents",
@@ -365,6 +392,7 @@ class AieosStack(Stack):
             logging=ecs.LogDrivers.aws_logs(stream_prefix="gateway", log_group=self.log_group),
             readonly_root_filesystem=True,
         )
+        self._collector(gateway_td, cfg, "gateway")
         gateway_role = gateway_td.task_role
         self.github_key.grant_read(gateway_role)
         self.sandbox_token.grant_read(gateway_role)
@@ -450,6 +478,25 @@ class AieosStack(Stack):
         }.items():
             CfnOutput(self, f"{name}Output", value=value)
 
+    def _collector(self, task_definition: ecs.TaskDefinition, cfg: EnvConfig, name: str) -> None:
+        """ADOT collector sidecar: OTLP/HTTP on the task's loopback only, exported to X-Ray.
+
+        Not essential: if it stops, the service keeps running and spans are dropped."""
+        if not cfg.tracing:
+            return
+        task_definition.add_container(
+            "otel-collector",
+            image=ecs.ContainerImage.from_registry(ADOT_COLLECTOR_IMAGE),
+            essential=False,
+            memory_reservation_mib=64,
+            environment={"AOT_CONFIG_CONTENT": COLLECTOR_CONFIG},
+            logging=ecs.LogDrivers.aws_logs(stream_prefix=f"{name}-otel", log_group=self.log_group),
+        )
+        # X-Ray has no resource-level permissions for these two actions.
+        task_definition.add_to_task_role_policy(
+            iam.PolicyStatement(actions=["xray:PutTraceSegments", "xray:PutTelemetryRecords"], resources=["*"])
+        )
+
     def _db_access(self, connections: ec2.Connections) -> None:
         self.db_sg.connections.allow_from(connections, ec2.Port.tcp(5432), "AI-EOS task to PostgreSQL")
 
@@ -526,6 +573,15 @@ class AieosStack(Stack):
             )
         )
         return role
+
+
+def _ui_env(cfg: EnvConfig) -> dict[str, str]:
+    values = {
+        "OIDC_UI_CLIENT_ID": cfg.oidc_ui_client_id,
+        "OIDC_UI_AUDIENCE": cfg.oidc_ui_audience,
+        "OIDC_UI_EXTRA_ORIGINS": cfg.oidc_ui_extra_origins,
+    }
+    return {k: v for k, v in values.items() if v}
 
 
 def _retention(days: int) -> logs.RetentionDays:

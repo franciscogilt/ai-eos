@@ -26,8 +26,12 @@ class EnvConfig:
     nat_gateways: int = 1
     api_desired_count: int = 1
     agents_desired_count: int = 1
-    sandbox_host_instance_type: str = "t3.large"
-    sandbox_host_count: int = 1
+    # Web dashboard sign-in: a public OIDC client with redirect URI https://<api-host>/ui/.
+    oidc_ui_client_id: str | None = None
+    oidc_ui_audience: str | None = None
+    oidc_ui_extra_origins: str | None = None  # comma-separated, when the token endpoint is on another origin
+    # Traces to AWS X-Ray through an ADOT collector sidecar in the API, agents and gateway tasks.
+    tracing: bool = False
     create_github_oidc_provider: bool = True
     log_retention_days: int = 30
     model_routing_path: str = "engineering/model-routing.yaml"

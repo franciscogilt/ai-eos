@@ -31,7 +31,11 @@ endpoints. Sandbox tasks cost only while they run. Check current AWS prices for 
 1. Fill `infrastructure/aws/cdk.json` → `aieos:staging`:
    - your OIDC issuer, audience and JWKS URL;
    - your Temporal Cloud address and namespace;
-   - optionally `certificate_arn` and `github_app_id`.
+   - optionally `certificate_arn` and `github_app_id`;
+   - optionally `oidc_ui_client_id` for the web dashboard: a **public** client at your identity provider with
+     redirect URI `https://<api-host>/ui/` (plus `oidc_ui_audience` / `oidc_ui_extra_origins` if your provider
+     needs them);
+   - optionally `"tracing": true` (see below).
 2. Install and log in:
    - `uv sync --group infra`, plus Node.js;
    - log in to AWS with an admin profile.
@@ -53,9 +57,18 @@ Actions → **deploy** → choose the environment. On the first run, tick `boots
 2. runs `cdk deploy` with that tag;
 3. runs the admin task: `bootstrap-db` (first time only), `alembic upgrade head`, then `publish-agents`.
 
+## Traces (optional)
+With `"tracing": true`, the API, agents and gateway tasks each get an ADOT collector sidecar
+(`aws-otel-collector`, pinned version). It listens only on the task's loopback (`127.0.0.1:4318`) and
+sends traces to AWS X-Ray. The services' task roles get `xray:PutTraceSegments` and
+`xray:PutTelemetryRecords`. Sandbox tasks never get a collector.
+
+Search in the X-Ray / CloudWatch traces console by the annotations `aieos.workflow_id`, `aieos.org_id`,
+`aieos.agent_run_id` and `gen_ai.agent.name`. X-Ray charges per trace recorded and retrieved beyond its
+free tier, and each sidecar takes a little of its task's CPU and memory. Check current prices before you
+turn it on in production. The sidecar image comes from the public ECR gallery through the NAT gateway.
+
 ## Not covered yet
 - **Sandbox start time.** A sandbox takes about a minute to start on Fargate.
-- **Observability.** CloudWatch Logs and Container Insights only. Setting an OTLP endpoint for traces is
-  left to you.
 - **Testing.** `bootstrap-db` is exercised only by its argument checks in tests. Run it against a staging
   RDS before production.

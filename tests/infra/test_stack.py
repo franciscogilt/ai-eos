@@ -13,6 +13,7 @@ from pathlib import Path
 from typing import Any
 
 import pytest
+import yaml
 
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / "infrastructure" / "aws"))
@@ -278,3 +279,46 @@ def test_first_deploy_runs_no_service_tasks():
         assert svc["Properties"]["DesiredCount"] == 0
     for svc in resources(synth(), "AWS::ECS::Service").values():
         assert svc["Properties"]["DesiredCount"] >= 1
+
+
+def test_tracing_is_off_by_default(staging):
+    for res in resources(staging, "AWS::ECS::TaskDefinition").values():
+        names = [d["Name"] for d in res["Properties"]["ContainerDefinitions"]]
+        assert "otel-collector" not in names
+        for d in res["Properties"]["ContainerDefinitions"]:
+            assert "OTEL_EXPORTER_OTLP_ENDPOINT" not in env_of(res, d["Name"])
+    assert "xray:" not in json.dumps(resources(staging, "AWS::IAM::Policy"))
+
+
+def test_tracing_adds_a_loopback_collector_to_the_three_services_only():
+    t = synth(tracing=True)
+    for service in ("web", "agents", "gateway"):  # "web" is the API container (ALB pattern)
+        td = task_def(t, service)
+        defs = {d["Name"]: d for d in td["Properties"]["ContainerDefinitions"]}
+        main = next(n for n in defs if n != "otel-collector")
+        collector = defs["otel-collector"]
+        assert collector["Essential"] is False
+        assert collector["Image"] == "public.ecr.aws/aws-observability/aws-otel-collector:v0.49.0"
+        assert "PortMappings" not in collector  # nothing outside the task can reach it
+        config = yaml.safe_load(env_of(td, "otel-collector")["AOT_CONFIG_CONTENT"])
+        assert config["receivers"]["otlp"]["protocols"] == {"http": {"endpoint": "127.0.0.1:4318"}}
+        assert config["service"]["pipelines"] == {
+            "traces": {"receivers": ["otlp"], "processors": ["batch"], "exporters": ["awsxray"]}
+        }
+        assert "aieos.workflow_id" in config["exporters"]["awsxray"]["indexed_attributes"]
+        assert env_of(td, main)["OTEL_EXPORTER_OTLP_ENDPOINT"] == "http://127.0.0.1:4318"
+    sandbox = task_def(t, "sandbox")["Properties"]["ContainerDefinitions"]
+    assert [d["Name"] for d in sandbox] == ["sandbox"]
+    assert "OTEL_EXPORTER_OTLP_ENDPOINT" not in env_of(task_def(t, "sandbox"), "sandbox")
+    for role in ("GatewayTaskTaskRole", "AgentsTaskTaskRole"):
+        policy = policy_text_for_role(t, role)
+        assert "xray:PutTraceSegments" in policy and "xray:GetSamplingRules" not in policy
+
+
+def test_dashboard_sign_in_settings_reach_the_api_only():
+    t = synth(oidc_ui_client_id="aieos-ui", oidc_ui_extra_origins="https://login.example.com")
+    api_env = env_of(task_def(t, "web"), "web")
+    assert api_env["OIDC_UI_CLIENT_ID"] == "aieos-ui"
+    assert api_env["OIDC_UI_EXTRA_ORIGINS"] == "https://login.example.com"
+    assert "OIDC_UI_AUDIENCE" not in api_env
+    assert "OIDC_UI_CLIENT_ID" not in env_of(task_def(t, "agents"), "agents")
