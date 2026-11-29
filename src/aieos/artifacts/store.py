@@ -44,6 +44,7 @@ ARTIFACT_KINDS = frozenset(
         "execution_log",
         "agent_output",
         "tool_result",
+        "repo_snapshot",
         "other",
     }
 )
@@ -123,6 +124,10 @@ class ArtifactStore:
         return f"{_scope(org_id, workflow_id)}/{kind}/{sha256}"
 
     # ------------------------------------------------------------------ write
+    @property
+    def max_bytes(self) -> int:
+        return self._max_bytes
+
     async def put(
         self,
         org_id: UUID,

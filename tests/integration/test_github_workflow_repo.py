@@ -97,3 +97,53 @@ def test_last_pushed_commit_comes_from_the_gateway_record(provisioned_db, org):
             await db.dispose()
 
     assert asyncio.run(main()) == "b" * 40  # latest successful push; the failed attempt does not count
+
+
+def test_restarted_worker_reads_the_stored_snapshot_not_github(provisioned_db, org):
+    """The first worker downloads and stores the snapshot; a new one (empty memory) reads it from the
+    artifact store. A damaged stored copy is ignored and the snapshot is downloaded again."""
+    import boto3
+    from moto import mock_aws
+
+    from aieos.artifacts.store import ArtifactStore
+    from aieos.gateway.handlers import ToolContext
+
+    ids = seed_workflow(provisioned_db.owner_conninfo, org)
+    fake = FakeGitHub()
+    fake.refs["main"] = fake.commit({"README.md": ("100644", b"hello\n"), "app/x.py": ("100644", b"X = 1\n")})
+    ctx = ToolContext(org, ids["workflow"], ids["run"], "developer", None)  # type: ignore[arg-type]
+
+    def downloads() -> int:
+        return sum(1 for r in fake.requests if r.url.host == "codeload.test")
+
+    async def fresh_worker_reads(db, store):
+        tools = GitHubTools(db, app(fake), store=store, sandboxes=None)
+        return (await tools.read_file(ctx, {"path": "app/x.py"}))["text"]
+
+    with mock_aws():
+        s3 = boto3.client("s3", region_name="us-east-1")
+        s3.create_bucket(Bucket="snap-bucket")
+
+        async def main():
+            db = Database(provisioned_db.app_async_url, pool_size=2, max_overflow=0)
+            try:
+                store = ArtifactStore(db, s3, bucket="snap-bucket")
+                assert await fresh_worker_reads(db, store) == "X = 1\n"
+                assert downloads() == 1
+                assert await fresh_worker_reads(db, store) == "X = 1\n"  # restart: from the store
+                assert downloads() == 1
+
+                with psycopg.connect(provisioned_db.owner_conninfo) as c:
+                    key, cls, ret = c.execute(
+                        """SELECT s3_key, classification, retention_class FROM artifacts
+                           WHERE workflow_id = %s AND kind = 'repo_snapshot'""",
+                        (ids["workflow"],),
+                    ).fetchone()
+                assert (cls, ret) == ("confidential", "ephemeral")
+                s3.put_object(Bucket="snap-bucket", Key=key, Body=b"tampered")  # fails the sha256 check
+                assert await fresh_worker_reads(db, store) == "X = 1\n"
+                assert downloads() == 2
+            finally:
+                await db.dispose()
+
+        asyncio.run(main())
