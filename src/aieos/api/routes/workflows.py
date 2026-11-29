@@ -7,6 +7,7 @@ from typing import Annotated, Any
 from uuid import UUID
 
 from fastapi import APIRouter, Query, Request, Response, status
+from pydantic import ValidationError
 from sqlalchemy import text
 from sqlalchemy.ext.asyncio import AsyncConnection
 
@@ -18,6 +19,8 @@ from aieos.api.schemas import (
     CostRow,
     CostsOut,
     GateOut,
+    QuestionOut,
+    QuestionsOut,
     RunOut,
     StepOut,
     TaskOut,
@@ -192,6 +195,26 @@ async def cancel_workflow(
         )
     await _orchestrator(request).request_cancel(row.temporal_workflow_id, body.reason)
     return {"status": "cancel_requested"}
+
+
+@router.get("/workflows/{workflow_id}/questions")
+async def open_questions(
+    org_id: UUID, workflow_id: UUID, request: Request, principal: CurrentPrincipal
+) -> QuestionsOut:
+    """The blocking questions the workflow is waiting on (empty unless it is awaiting input)."""
+    async with get_db(request).tenant(org_id) as conn:
+        await authorize_org(conn, principal, Permission.WORKFLOW_READ)
+        row = await _get(conn, workflow_id)
+    if row.status != "awaiting_input":
+        return QuestionsOut(workflow_status=row.status, questions=[])
+    state = await _orchestrator(request).query_status(row.temporal_workflow_id)
+    questions = []
+    for q in state.open_questions[:50]:
+        try:
+            questions.append(QuestionOut.model_validate(q))
+        except ValidationError:
+            continue  # a malformed entry is skipped rather than failing the page
+    return QuestionsOut(workflow_status=row.status, questions=questions)
 
 
 @router.post("/workflows/{workflow_id}/clarifications", status_code=status.HTTP_202_ACCEPTED)

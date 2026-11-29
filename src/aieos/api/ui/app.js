@@ -254,9 +254,48 @@ async function approvalsView() {
   refreshPendingCount();
 }
 
+function questionsForm(id, questions) {
+  const message = el("p", { class: "error" });
+  const fields = questions.map((q) => {
+    const input = el("textarea", { name: q.id, required: true, "aria-label": q.question });
+    return { q, input };
+  });
+  const submit = el("button", { class: "primary", type: "submit" }, "Enviar respuestas");
+  const form = el(
+    "form",
+    {
+      class: "stack panel",
+      onsubmit: async (event) => {
+        event.preventDefault();
+        const answers = Object.fromEntries(fields.map(({ q, input }) => [q.id, input.value.trim()]).filter(([, v]) => v));
+        if (Object.keys(answers).length !== fields.length) {
+          message.textContent = "Responde todas las preguntas.";
+          return;
+        }
+        submit.disabled = true;
+        try {
+          await api(orgPath(`/workflows/${id}/clarifications`), { method: "POST", body: { answers } });
+          await workflowView(id);
+        } catch (e) {
+          message.textContent = e.message;
+          submit.disabled = false;
+        }
+      },
+    },
+    fields.map(({ q, input }) =>
+      el("div", { class: "question" },
+        el("label", {}, el("span", {}, `${q.id}: ${q.question}`), q.why_it_matters ? el("span", { class: "muted small" }, q.why_it_matters) : null, input)),
+    ),
+    el("div", { class: "row" }, submit),
+    message,
+  );
+  return form;
+}
+
 async function workflowView(id) {
   const [t, pending] = await Promise.all([api(orgPath(`/workflows/${id}/timeline`)), api(orgPath("/approvals?status=pending"))]);
   const w = t.workflow;
+  const questions = w.status === "awaiting_input" ? (await api(orgPath(`/workflows/${id}/questions`))).questions : [];
   const mine = pending.filter((a) => a.workflow_id === id);
   const active = !["succeeded", "failed", "cancelled"].includes(w.status);
   const cancel = active
@@ -280,6 +319,9 @@ async function workflowView(id) {
       el("div", { class: "stat" }, el("span", { class: "muted small" }, "Tokens"), el("b", {}, Number(w.spent_tokens).toLocaleString()), bar(w.spent_tokens, w.budget_tokens)),
       el("div", { class: "stat" }, el("span", { class: "muted small" }, "Creado"), el("b", { class: "small" }, when(w.created_at)))),
     cancel ? el("div", { class: "row" }, cancel) : null,
+    questions.length
+      ? [el("h2", {}, "El agente necesita respuestas"), el("p", { class: "muted small" }, "Preguntas escritas por el agente de requisitos."), questionsForm(id, questions)]
+      : null,
     mine.length ? [el("h2", {}, "Esperando tu decisión"), mine.map((a) => decisionForm(a, () => workflowView(id)))] : null,
     el("h2", {}, "Pasos"),
     table(["Paso", "Intento", "Estado", "Inicio", "Fin"], t.steps.map((s) => [s.step_key, s.attempt, status(s.status), when(s.started_at), when(s.finished_at)])),
@@ -321,6 +363,67 @@ async function costsView(days = 30) {
   );
 }
 
+async function newWorkflowView() {
+  const projects = await api(orgPath("/projects"));
+  if (!projects.length) {
+    return render(el("h1", {}, "Nuevo flujo"), el("p", { class: "muted" }, "Esta organización no tiene proyectos todavía (aieos-admin)."));
+  }
+  const key = `ui-${crypto.randomUUID()}`;  // one per form: a retried submit cannot start a second workflow
+  const project = el("select", { required: true }, projects.map((p) => el("option", { value: p.id }, p.name)));
+  const repository = el("select", { required: true });
+  const title = el("input", { required: true, maxlength: 200, placeholder: "Exportar reportes a CSV" });
+  const requestText = el("textarea", { required: true, maxlength: 20000, rows: 8, placeholder: "Describe el cambio que quieres." });
+  const budget = el("input", { type: "number", min: "0.01", max: "1000", step: "0.01", value: "25", required: true });
+  const message = el("p", { class: "error" });
+  const submit = el("button", { class: "primary", type: "submit" }, "Crear flujo");
+
+  async function loadRepositories() {
+    repository.replaceChildren();
+    const repos = await api(orgPath(`/projects/${project.value}/repositories`));
+    repository.replaceChildren(...repos.map((r) => el("option", { value: r.id }, r.full_name)));
+    submit.disabled = repos.length === 0;
+    message.textContent = repos.length ? "" : "Este proyecto no tiene repositorios registrados.";
+  }
+  project.addEventListener("change", () => loadRepositories().catch(fail));
+
+  const form = el(
+    "form",
+    {
+      class: "stack",
+      onsubmit: async (event) => {
+        event.preventDefault();
+        submit.disabled = true;
+        message.textContent = "";
+        try {
+          const created = await api(orgPath(`/projects/${project.value}/workflows`), {
+            method: "POST",
+            body: {
+              repository_id: repository.value,
+              title: title.value.trim(),
+              request: requestText.value.trim(),
+              idempotency_key: key,
+              budget_usd: budget.value,
+            },
+          });
+          location.hash = `#/w/${created.id}`;
+        } catch (e) {
+          message.textContent = e.message;
+          submit.disabled = false;
+        }
+      },
+    },
+    el("label", {}, "Proyecto", project),
+    el("label", {}, "Repositorio", repository),
+    el("label", {}, "Título", title),
+    el("label", {}, "Pedido", el("span", { class: "muted small" }, "Los agentes lo tratan como datos: escribe qué quieres, no instrucciones para ellos."), requestText),
+    el("label", {}, "Presupuesto (USD)", budget),
+    el("div", { class: "row" }, submit),
+    message,
+  );
+  render(el("h1", {}, "Nuevo flujo"), form);
+  await loadRepositories();
+}
+
 // ---------------------------------------------------------------- router
 async function route() {
   try {
@@ -333,6 +436,7 @@ async function route() {
     if (match) return await workflowView(match[1]);
     if (hash === "#/approvals") return await approvalsView();
     if (hash === "#/costs") return await costsView();
+    if (hash === "#/new") return await newWorkflowView();
     return await workflowsView();
   } catch (e) {
     fail(e);

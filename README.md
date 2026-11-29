@@ -100,6 +100,7 @@ Jaeger `http://localhost:16686`.
 | GET | `/v1/orgs/{org_id}/workflows`, `/v1/orgs/{org_id}/workflows/{id}` | any member |
 | GET | `/v1/orgs/{org_id}/workflows/{id}/timeline` | any member; steps, tasks, gates, agent runs with cost |
 | GET | `/v1/orgs/{org_id}/costs?days=30` | any member; model spend by day, agent and model |
+| GET | `/v1/orgs/{org_id}/workflows/{id}/questions` | any member; the blocking questions the workflow waits on |
 | POST | `/v1/orgs/{org_id}/workflows/{id}/cancel`, `/clarifications` | creator, admin, owner |
 | GET | `/v1/orgs/{org_id}/approvals`, `/v1/orgs/{org_id}/approvals/{id}` | any member |
 | POST | `/v1/orgs/{org_id}/approvals/{id}/decision` | approver, owner (and in the project's `approver_roles`); four-eyes for Level 4 |
@@ -109,8 +110,8 @@ User CLI: `AIEOS_API_URL`, `AIEOS_TOKEN`, `AIEOS_ORG` in the environment, then
 
 ### Web dashboard
 
-`/ui/` serves a small static page (no build step, no third-party code) to follow workflows, approve or
-reject pending steps and review costs. Sign-in is OIDC authorization code with PKCE in the browser:
+`/ui/` serves a small static page (no build step, no third-party code) to start workflows, follow them,
+answer the Requirements agent's blocking questions, approve or reject pending steps and review costs. Sign-in is OIDC authorization code with PKCE in the browser:
 register a **public** client at your identity provider with redirect URI `https://<api-host>/ui/` and set
 `OIDC_UI_CLIENT_ID` (optionally `OIDC_UI_SCOPES`, `OIDC_UI_AUDIENCE`, and `OIDC_UI_EXTRA_ORIGINS` when the
 provider's token endpoint is on another origin than the issuer). The access token is kept in
