@@ -43,9 +43,9 @@ http://127.0.0.1:16686 and search by service, or by the `aieos.workflow_id` tag.
 
 ## AWS
 
-The stack sets `OTEL_SERVICE_NAME` per service but no collector yet, so tracing is off there.
-To turn it on, add an ADOT collector sidecar to the API, agents and gateway task definitions and set
-`OTEL_EXPORTER_OTLP_ENDPOINT=http://localhost:4318`. Sandbox tasks never get one: they have no route out.
+Set `"tracing": true` in `infrastructure/aws/cdk.json` for the environment. The stack then adds an ADOT
+collector sidecar to the API, agents and gateway tasks, listening on loopback only, and exports to AWS X-Ray
+(see `docs/aws.md` → Traces). Off by default.
 
-Until then, the costs page of the dashboard (`/ui/#/costs`) and `GET /v1/orgs/{org}/costs` cover
-spend, and CloudWatch Logs carries the structured logs (each with `trace_id` when tracing is on).
+Without it, the costs page of the dashboard (`/ui/#/costs`) and `GET /v1/orgs/{org}/costs` cover spend, and
+CloudWatch Logs holds the structured logs.
