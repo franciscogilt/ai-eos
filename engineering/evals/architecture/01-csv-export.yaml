@@ -1,0 +1,20 @@
+id: csv-export
+agent: architecture
+context:
+  requirements:
+    summary: CSV export of reports
+    facts: [The Reports page lists reports the user may view]
+    assumptions: []
+    requirements:
+      - {id: REQ-1, statement: Users can export a report they may view as a CSV file, priority: must, sources: [{kind: request, ref: add an Export CSV button}]}
+      - {id: REQ-2, statement: Exports respect the user's report permissions, priority: must, sources: [{kind: request, ref: Exports must respect report permissions}]}
+    acceptance_criteria:
+      - {id: AC-1, requirement_ids: [REQ-1], given: a report the user may view, when: "they request GET /reports/{id}.csv", then: a CSV with a header row is returned}
+      - {id: AC-2, requirement_ids: [REQ-2], given: a report the user may not view, when: they request its CSV, then: the response is 403 and no data is returned}
+    open_questions: []
+    out_of_scope: []
+expect:
+  files_expected: [app/reports.py]
+  security_mentions: [can_view_report]
+  max_tasks: 3
+  max_new_dependencies: 0

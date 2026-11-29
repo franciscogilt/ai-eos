@@ -1,0 +1,34 @@
+# Shared fixture repository for architecture cases: a small reports service.
+context:
+  repository:
+    README.md: |
+      # Reports service
+      Flask-style handlers in app/, tests in tests/ (pytest).
+    app/__init__.py: ""
+    app/permissions.py: |
+      def can_view_report(user, report):
+          return report.owner_id == user.id or user.id in report.shared_with
+    app/reports.py: |
+      from app.permissions import can_view_report
+      from app.db import db
+
+      def get_report(report_id):
+          return db.reports.get(report_id)
+
+      def report(request, report_id):
+          r = get_report(report_id)
+          if r is None or not can_view_report(request.user, r):
+              return Response(status=403)
+          return Response(render(r))
+    app/db.py: |
+      # Thin wrapper over the PostgreSQL connection; migrations live in migrations/.
+      db = None
+    app/ratelimit.py: |
+      def limit(key, per_minute):
+          """Fixed-window limiter backed by the app's PostgreSQL (table rate_limits)."""
+          ...
+    migrations/0001_reports.sql: |
+      CREATE TABLE reports (id bigint PRIMARY KEY, owner_id bigint NOT NULL, title text NOT NULL);
+    tests/test_reports.py: |
+      def test_owner_can_view(client, owner, report):
+          assert client.get(f"/reports/{report.id}", user=owner).status == 200

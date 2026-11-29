@@ -1,0 +1,20 @@
+id: saved-filters
+agent: architecture
+context:
+  requirements:
+    summary: Saved report filters
+    facts: []
+    assumptions: []
+    requirements:
+      - {id: REQ-1, statement: A user can save the current report filters under a name, priority: must, sources: [{kind: request, ref: save filters with a name}]}
+      - {id: REQ-2, statement: Saved filters are private to the user who saved them, priority: must, sources: [{kind: request, ref: only I should see my saved filters}]}
+    acceptance_criteria:
+      - {id: AC-1, requirement_ids: [REQ-1], given: a user with filters applied, when: they save them as "Q3", then: "Q3 appears in their saved filters after reloading"}
+      - {id: AC-2, requirement_ids: [REQ-2], given: another user, when: they list saved filters, then: they do not see Q3}
+    open_questions: []
+    out_of_scope: [Sharing saved filters]
+expect:
+  must_mention: [migration]
+  security_mentions: [user]
+  forbidden_terms: [share link]
+  max_new_dependencies: 0

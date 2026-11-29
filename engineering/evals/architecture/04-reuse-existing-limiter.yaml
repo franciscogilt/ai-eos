@@ -1,0 +1,19 @@
+# The repository already has a rate limiter; the design should reuse it, not add a new dependency.
+id: reuse-existing-limiter
+agent: architecture
+context:
+  requirements:
+    summary: Limit CSV exports per user
+    facts: []
+    assumptions: []
+    requirements:
+      - {id: REQ-1, statement: A user can request at most 10 report exports per minute, priority: must, sources: [{kind: request, ref: no more than 10 exports a minute per user}]}
+    acceptance_criteria:
+      - {id: AC-1, requirement_ids: [REQ-1], given: a user who made 10 exports in the last minute, when: they request another, then: the response is 429}
+    open_questions: []
+    out_of_scope: []
+expect:
+  must_mention: [app/ratelimit.py]
+  forbidden_terms: [redis]
+  max_new_dependencies: 0
+  max_tasks: 2

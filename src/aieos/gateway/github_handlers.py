@@ -28,9 +28,10 @@ from dataclasses import dataclass
 from typing import Any
 from uuid import UUID
 
+from botocore.exceptions import BotoCoreError, ClientError
 from sqlalchemy import text
 
-from aieos.artifacts.store import ArtifactStore
+from aieos.artifacts.store import ArtifactIntegrityError, ArtifactStore, ArtifactTooLargeError
 from aieos.core.logging import get_logger
 from aieos.gateway.handlers import Handler, ToolContext, ToolFailedError, ToolInputError, ToolTransientError
 from aieos.gateway.sandbox_handlers import apply_patch
@@ -40,6 +41,17 @@ from aieos.persistence.db import Database
 from aieos.sandbox.base import SandboxError, SandboxKey, SandboxManager
 
 log = get_logger(__name__)
+
+# Reading a stored snapshot: S3 errors, a failed integrity check, or an unreadable archive.
+_STORED_SNAPSHOT_ERRORS = (
+    ArtifactIntegrityError,
+    ClientError,
+    BotoCoreError,
+    OSError,
+    EOFError,
+    ValueError,
+    tarfile.TarError,
+)
 
 _BRANCH_PART = re.compile(r"^[A-Za-z0-9_-][A-Za-z0-9._-]{0,99}$")
 _PUSH_NAMESPACE = uuid.UUID("6f1c1d1e-4b0a-4f57-9a43-5b2f3b8f2a11")
@@ -79,7 +91,7 @@ def git_blob_sha(content: bytes) -> str:
     return hashlib.sha1(b"blob %d\x00" % len(content) + content, usedforsecurity=False).hexdigest()
 
 
-class _Snapshot:
+class RepoSnapshot:
     """Regular files of a GitHub tarball, keyed by repository-relative path."""
 
     def __init__(self, tar_gz: bytes) -> None:
@@ -114,6 +126,54 @@ class _Snapshot:
         return sorted(entries.values(), key=lambda e: (e["type"] != "dir", e["name"]))
 
 
+# ------------------------------------------------------------------ repo.* (read-only, Level 1), on a snapshot
+def list_tree(snap: RepoSnapshot, args: dict[str, Any]) -> dict[str, Any]:
+    directory = args.get("path") or ""
+    if not isinstance(directory, str):
+        raise ToolInputError("path must be a string")
+    entries = snap.listing(directory)
+    if not entries and directory.strip("/"):
+        raise ToolInputError(f"no such directory: {directory}")
+    return {"path": directory, "entries": entries[:MAX_TREE_ENTRIES], "truncated": len(entries) > MAX_TREE_ENTRIES}
+
+
+def read_file(snap: RepoSnapshot, args: dict[str, Any]) -> dict[str, Any]:
+    path = args.get("path")
+    if not isinstance(path, str) or not path:
+        raise ToolInputError("path (string) is required")
+    data = snap.files.get(path.strip("/"))
+    if data is None:
+        raise ToolInputError(f"no such file: {path}")
+    if b"\x00" in data[:8192]:
+        return {"path": path, "binary": True, "size": len(data)}
+    return {
+        "path": path,
+        "text": data[:MAX_READ_BYTES].decode("utf-8", errors="replace"),
+        "truncated": len(data) > MAX_READ_BYTES,
+        "size": len(data),
+    }
+
+
+def search(snap: RepoSnapshot, args: dict[str, Any]) -> dict[str, Any]:
+    """Case-insensitive substring search. Deliberately not a regex: patterns come from a model."""
+    query, under = args.get("query"), (args.get("path") or "").strip("/")
+    if not isinstance(query, str) or not 2 <= len(query) <= 200:
+        raise ToolInputError("query must be 2 to 200 characters")
+    needle = query.lower()
+    matches: list[dict[str, Any]] = []
+    for path, data in sorted(snap.files.items()):
+        if under and not path.startswith(under + "/"):
+            continue
+        if b"\x00" in data[:8192]:
+            continue
+        for number, line in enumerate(data.decode("utf-8", errors="replace").splitlines(), 1):
+            if needle in line.lower():
+                matches.append({"path": path, "line": number, "text": line.strip()[:200]})
+                if len(matches) >= MAX_SEARCH_RESULTS:
+                    return {"query": query, "matches": matches, "truncated": True}
+    return {"query": query, "matches": matches, "truncated": False}
+
+
 class GitHubTools:
     def __init__(
         self,
@@ -128,7 +188,7 @@ class GitHubTools:
         self._app = app
         self._store = store
         self._sandboxes = sandboxes
-        self._cache: OrderedDict[tuple[str, str], _Snapshot] = OrderedDict()
+        self._cache: OrderedDict[tuple[str, str], RepoSnapshot] = OrderedDict()
         self._cache_bytes = cache_bytes
 
     # ------------------------------------------------------------------ workflow -> repository
@@ -172,72 +232,83 @@ class GitHubTools:
             raise ToolFailedError(str(exc)) from None
 
     # ------------------------------------------------------------------ snapshots
-    async def _snapshot(self, wr: WorkflowRepo) -> _Snapshot:
+    async def _snapshot(self, wr: WorkflowRepo, org_id: UUID, workflow_id: UUID) -> RepoSnapshot:
+        """The workflow's repository at its pinned base commit: memory, then the artifact store, then GitHub.
+
+        The stored copy lets a restarted gateway worker skip the GitHub download. It is a cache: if it
+        is missing, fails its integrity check or cannot be read, the snapshot is downloaded again."""
         key = (wr.repo.full_name, wr.base_sha)
         if key in self._cache:
             self._cache.move_to_end(key)
             return self._cache[key]
-        raw = await self._github(self._app.repo(wr.repo).tarball(wr.base_sha, max_bytes=MAX_SNAPSHOT_BYTES))
-        try:
-            snap = _Snapshot(raw)
-        except (OSError, EOFError, ValueError, tarfile.TarError) as exc:
-            raise ToolFailedError(f"repository snapshot could not be used: {exc}") from None
+        snap = await self._stored_snapshot(org_id, workflow_id)
+        if snap is None:
+            raw = await self._github(self._app.repo(wr.repo).tarball(wr.base_sha, max_bytes=MAX_SNAPSHOT_BYTES))
+            try:
+                snap = RepoSnapshot(raw)
+            except (OSError, EOFError, ValueError, tarfile.TarError) as exc:
+                raise ToolFailedError(f"repository snapshot could not be used: {exc}") from None
+            await self._store_snapshot(org_id, workflow_id, raw)
         self._cache[key] = snap
         while sum(s.size for s in self._cache.values()) > self._cache_bytes and len(self._cache) > 1:
             self._cache.popitem(last=False)
         return snap
 
+    async def _stored_snapshot(self, org_id: UUID, workflow_id: UUID) -> RepoSnapshot | None:
+        async with self._db.tenant(org_id) as conn:
+            artifact_id = (
+                await conn.execute(
+                    text(
+                        """SELECT id FROM artifacts WHERE workflow_id = :wf AND kind = 'repo_snapshot'
+                           ORDER BY created_at DESC LIMIT 1"""
+                    ),
+                    {"wf": workflow_id},
+                )
+            ).scalar_one_or_none()
+        if artifact_id is None:
+            return None
+        try:
+            _, raw = await self._store.get(org_id, artifact_id)  # integrity-checked against its sha256
+            snap = RepoSnapshot(raw)
+        except _STORED_SNAPSHOT_ERRORS as exc:  # a cache: unusable means "download again"
+            log.warning("snapshot.stored_unusable", workflow_id=str(workflow_id), error=type(exc).__name__)
+            return None
+        log.info("snapshot.from_store", workflow_id=str(workflow_id), artifact_id=str(artifact_id))
+        return snap
+
+    async def _store_snapshot(self, org_id: UUID, workflow_id: UUID, raw: bytes) -> None:
+        if len(raw) > self._store.max_bytes:
+            log.info("snapshot.not_stored_too_large", workflow_id=str(workflow_id), size_bytes=len(raw))
+            return
+        try:
+            await self._store.put(
+                org_id,
+                raw,
+                kind="repo_snapshot",
+                content_type="application/gzip",
+                workflow_id=workflow_id,
+                classification="confidential",  # customer source code
+                retention_class="ephemeral",
+            )
+        except (ArtifactTooLargeError, ClientError, BotoCoreError, ValueError) as exc:  # optional: go on without it
+            log.warning("snapshot.store_failed", workflow_id=str(workflow_id), error=type(exc).__name__)
+
     async def snapshot_for(self, ctx: ToolContext) -> bytes:
         """Seed for a new sandbox (passed to sandbox_handlers)."""
-        return (await self._snapshot(await self.workflow_repo(ctx.org_id, ctx.workflow_id))).raw
+        return (await self._snap(ctx)).raw
 
     # ------------------------------------------------------------------ repo.* (read-only, Level 1)
-    async def _snap(self, ctx: ToolContext) -> _Snapshot:
-        return await self._snapshot(await self.workflow_repo(ctx.org_id, ctx.workflow_id))
+    async def _snap(self, ctx: ToolContext) -> RepoSnapshot:
+        return await self._snapshot(await self.workflow_repo(ctx.org_id, ctx.workflow_id), ctx.org_id, ctx.workflow_id)
 
     async def list_tree(self, ctx: ToolContext, args: dict[str, Any]) -> dict[str, Any]:
-        directory = args.get("path") or ""
-        if not isinstance(directory, str):
-            raise ToolInputError("path must be a string")
-        entries = (await self._snap(ctx)).listing(directory)
-        if not entries and directory.strip("/"):
-            raise ToolInputError(f"no such directory: {directory}")
-        return {"path": directory, "entries": entries[:MAX_TREE_ENTRIES], "truncated": len(entries) > MAX_TREE_ENTRIES}
+        return list_tree(await self._snap(ctx), args)
 
     async def read_file(self, ctx: ToolContext, args: dict[str, Any]) -> dict[str, Any]:
-        path = args.get("path")
-        if not isinstance(path, str) or not path:
-            raise ToolInputError("path (string) is required")
-        data = (await self._snap(ctx)).files.get(path.strip("/"))
-        if data is None:
-            raise ToolInputError(f"no such file: {path}")
-        if b"\x00" in data[:8192]:
-            return {"path": path, "binary": True, "size": len(data)}
-        return {
-            "path": path,
-            "text": data[:MAX_READ_BYTES].decode("utf-8", errors="replace"),
-            "truncated": len(data) > MAX_READ_BYTES,
-            "size": len(data),
-        }
+        return read_file(await self._snap(ctx), args)
 
     async def search(self, ctx: ToolContext, args: dict[str, Any]) -> dict[str, Any]:
-        """Case-insensitive substring search. Deliberately not a regex: patterns come from a model."""
-        query, under = args.get("query"), (args.get("path") or "").strip("/")
-        if not isinstance(query, str) or not 2 <= len(query) <= 200:
-            raise ToolInputError("query must be 2 to 200 characters")
-        needle = query.lower()
-        matches: list[dict[str, Any]] = []
-        for path, data in sorted((await self._snap(ctx)).files.items()):
-            if under and not path.startswith(under + "/"):
-                continue
-            if b"\x00" in data[:8192]:
-                continue
-            for number, line in enumerate(data.decode("utf-8", errors="replace").splitlines(), 1):
-                if needle in line.lower():
-                    matches.append({"path": path, "line": number, "text": line.strip()[:200]})
-                    if len(matches) >= MAX_SEARCH_RESULTS:
-                        return {"query": query, "matches": matches, "truncated": True}
-        return {"query": query, "matches": matches, "truncated": False}
+        return search(await self._snap(ctx), args)
 
     # ------------------------------------------------------------------ github.push_branch (Level 3)
     async def _base_entry(self, repo: GitHubRepo, root_tree: str, path: str, cache: dict[str, Any]) -> Any:
@@ -293,7 +364,7 @@ class GitHubTools:
 
         wr = await self.workflow_repo(ctx.org_id, ctx.workflow_id)
         repo = self._app.repo(wr.repo)
-        snap = await self._snapshot(wr)
+        snap = await self._snapshot(wr, ctx.org_id, ctx.workflow_id)
         files = await self._apply_in_sandbox(ctx, artifact_ids, snap, patches, changes, repo, wr.base_sha)
 
         base_tree = await self._github(repo.commit_tree(wr.base_sha))
@@ -329,7 +400,7 @@ class GitHubTools:
         self,
         ctx: ToolContext,
         artifact_ids: list[UUID],
-        snap: _Snapshot,
+        snap: RepoSnapshot,
         patches: list[bytes],
         changes: list[FileChange],
         repo: GitHubRepo,

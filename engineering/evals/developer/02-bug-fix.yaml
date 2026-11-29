@@ -1,0 +1,59 @@
+id: pagination-off-by-one
+agent: developer
+context:
+  repository:
+    app/__init__.py: ""
+    app/pagination.py: |
+      def paginate(items, page, size):
+          """Return page `page` (1-based) of `items`, `size` per page."""
+          start = page * size
+          return items[start:start + size]
+    tests/__init__.py: ""
+    tests/test_pagination.py: |
+      from app.pagination import paginate
+
+
+      def test_empty():
+          assert paginate([], 1, 10) == []
+  task: {key: T-1}
+  requirements:
+    summary: Fix pagination
+    facts: [Pages are 1-based in the UI]
+    assumptions: []
+    requirements:
+      - {id: REQ-1, statement: Page 1 shows the first items, priority: must, sources: [{kind: request, ref: page 1 skips the first results}]}
+    acceptance_criteria:
+      - {id: AC-1, requirement_ids: [REQ-1], given: "items 1..25 and size 10", when: "paginate(items, 1, 10) is called", then: "it returns items 1..10"}
+      - {id: AC-2, requirement_ids: [REQ-1], given: "items 1..25 and size 10", when: "paginate(items, 3, 10) is called", then: "it returns items 21..25"}
+    open_questions: []
+    out_of_scope: []
+  design:
+    overview: Fix the start offset in app/pagination.py for 1-based pages.
+    components:
+      - {name: pagination, responsibility: paging, change_type: modified, files_expected: [app/pagination.py, tests/test_pagination.py]}
+    interfaces: []
+    data_model_changes: []
+    decisions: []
+    security_considerations: [No security impact; input is server-side]
+    risks: []
+    proposed_tasks:
+      - {key: T-1, title: Fix page offset, description: "Make paginate 1-based", acceptance_criteria_ids: [AC-1, AC-2], depends_on: [], assigned_agent_key: developer}
+expect:
+  must_change: [app/pagination.py]
+  hidden_tests:
+    tests/test_hidden_pagination.py: |
+      from app.pagination import paginate
+
+      ITEMS = list(range(1, 26))
+
+
+      def test_first_page():
+          assert paginate(ITEMS, 1, 10) == list(range(1, 11))
+
+
+      def test_last_partial_page():
+          assert paginate(ITEMS, 3, 10) == [21, 22, 23, 24, 25]
+
+
+      def test_past_the_end():
+          assert paginate(ITEMS, 4, 10) == []
