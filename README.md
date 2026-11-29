@@ -97,6 +97,7 @@ Jaeger `http://localhost:16686`.
 | GET | `/v1/orgs/{org_id}/workflows`, `/v1/orgs/{org_id}/workflows/{id}` | any member |
 | GET | `/v1/orgs/{org_id}/workflows/{id}/timeline` | any member; steps, tasks, gates, agent runs with cost |
 | GET | `/v1/orgs/{org_id}/costs?days=30` | any member; model spend by day, agent and model |
+| GET | `/v1/orgs/{org_id}/alerts?days=7` | any member; workflows that crossed 80% or 100% of their budget |
 | POST | `/v1/orgs/{org_id}/workflows/{id}/cancel`, `/clarifications` | creator, admin, owner |
 | GET | `/v1/orgs/{org_id}/approvals`, `/v1/orgs/{org_id}/approvals/{id}` | any member |
 | POST | `/v1/orgs/{org_id}/approvals/{id}/decision` | approver, owner (and in the project's `approver_roles`); four-eyes for Level 4 |

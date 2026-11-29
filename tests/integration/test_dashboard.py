@@ -153,3 +153,50 @@ def test_ui_never_renders_data_as_html():
     js = resources.files("aieos.api").joinpath("ui", "app.js").read_text()
     for sink in ("innerHTML", "outerHTML", "insertAdjacentHTML", "document.write", "eval(", "new Function"):
         assert sink not in js
+
+
+def test_budget_alerts_come_from_the_real_metering_path(env, provisioned_db):
+    import asyncio
+
+    from aieos.persistence.db import Database
+    from aieos.providers.metering import MeteringContext, PostgresUsageRecorder
+    from aieos.providers.pricing import TokenUsage
+
+    owner = provisioned_db.owner_conninfo
+    mine = seed_workflow(owner, env.a, budget_usd="1.00")
+    theirs = seed_workflow(owner, env.b, budget_usd="1.00")
+
+    async def spend(org, ids, costs, tag):
+        db = Database(provisioned_db.app_async_url, pool_size=1, max_overflow=0)
+        try:
+            rec = PostgresUsageRecorder(db)
+            ctx = MeteringContext(
+                org_id=org,
+                workflow_id=ids["workflow"],
+                agent_run_id=ids["run"],
+                agent_key="developer",
+                run_max_cost_usd=Decimal("5"),
+                run_max_tokens=10**6,
+            )
+            for i, cost in enumerate(costs):
+                await rec.record(
+                    ctx,
+                    provider="openai",
+                    model="m",
+                    usage=TokenUsage(10, 0, 1),
+                    cost_usd=Decimal(cost),
+                    provider_request_id=f"alert-{ids['workflow']}-{tag}-{i}",
+                )
+        finally:
+            await db.dispose()
+
+    asyncio.run(spend(env.a, mine, ["0.85"], "a"))  # crosses 80%
+    asyncio.run(spend(env.a, mine, ["0.30"], "b"))  # crosses 100%
+    asyncio.run(spend(env.b, theirs, ["0.90"], "c"))  # another tenant
+    alerts = get(env, f"/v1/orgs/{env.a}/alerts", "dash-viewer").json()
+    ours = [a for a in alerts if a["workflow_id"] == str(mine["workflow"])]
+    assert [a["kind"] for a in ours] == ["exhausted", "warning"]  # newest first
+    assert Decimal(ours[0]["spent_usd"]) == Decimal("1.15") and Decimal(ours[0]["budget_usd"]) == Decimal("1.00")
+    assert str(theirs["workflow"]) not in {a["workflow_id"] for a in alerts}
+    assert get(env, f"/v1/orgs/{env.a}/alerts?days=0").status_code == 422
+    assert env.client.get(f"/v1/orgs/{env.a}/alerts").status_code == 401
