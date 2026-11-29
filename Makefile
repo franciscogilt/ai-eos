@@ -3,7 +3,7 @@ SHELL := /bin/bash
 .DEFAULT_GOAL := help
 ENV_FILE ?= .env
 
-.PHONY: help install up up-api down reset migrate test test-integration check fmt audit dev-keys run-api create-org token publish-agents run-worker-agents run-worker-gateway test-temporal eval eval-qa sandbox-image test-sandbox
+.PHONY: help install up up-api down reset migrate test test-integration check fmt audit dev-keys run-api create-org token publish-agents run-worker-agents run-worker-gateway test-temporal eval eval-qa eval-architecture eval-developer sandbox-image test-sandbox
 
 help: ## List targets
 	@grep -E '^[a-z-]+:.*## ' $(MAKEFILE_LIST) | awk -F ':.*## ' '{printf "  %-18s %s\n", $$1, $$2}'
@@ -78,6 +78,12 @@ eval: ## Golden-set eval of the Requirements agent against REAL models (spends u
 
 eval-qa: ## Golden-set eval of the QA/Security agent (scripted platform evidence; real model)
 	set -a; source $(ENV_FILE); set +a; uv run aieos-eval --agent qa_security --cases engineering/evals/qa_security --max-usd $${MAX_USD:-2}
+
+eval-architecture: ## Golden-set eval of the Architecture agent (fixture repositories; real model)
+	set -a; source $(ENV_FILE); set +a; uv run aieos-eval --agent architecture --cases engineering/evals/architecture --max-usd $${MAX_USD:-2}
+
+eval-developer: sandbox-image ## Golden-set eval of the Developer agent in the Docker sandbox, judged by hidden tests
+	set -a; source $(ENV_FILE); set +a; uv run aieos-eval --agent developer --cases engineering/evals/developer --sandbox-image aieos-sandbox:local --max-usd $${MAX_USD:-3}
 
 sandbox-image: ## Build the code-execution sandbox image
 	docker build -f infrastructure/docker/sandbox.Dockerfile -t aieos-sandbox:local .
