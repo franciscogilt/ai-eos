@@ -32,6 +32,7 @@ a { color: var(--accent); }
 .bar { height: .55rem; background: var(--line); border-radius: 99px; overflow: hidden; min-width: 80px; }
 .bar > span { display: block; height: 100%; background: var(--accent); }
 .bar.over > span { background: var(--bad); }
+.bar.warn > span { background: var(--warn); }
 button { font: inherit; padding: .4rem .9rem; border-radius: 6px; border: 1px solid var(--line); background: var(--panel); color: var(--text); cursor: pointer; }
 button.primary { background: var(--accent); border-color: var(--accent); color: #fff; }
 button.danger { color: var(--bad); border-color: var(--bad); }
@@ -43,3 +44,6 @@ textarea { width: 100%; min-height: 4.5rem; }
 .error { color: var(--bad); }
 .login { max-width: 460px; margin: 3rem auto; }
 pre { white-space: pre-wrap; word-break: break-word; font-size: .82rem; margin: 0; }
+.alerts { border-left: 3px solid var(--warn); }
+.alerts ul { margin: .25rem 0 0; padding-left: 1rem; }
+.alerts li { margin: .25rem 0; }
