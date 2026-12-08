@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import contextlib
-from typing import Protocol
+from typing import Any, Protocol
 
 from temporalio.client import Client
 from temporalio.common import WorkflowIDConflictPolicy, WorkflowIDReusePolicy
@@ -12,7 +12,12 @@ from temporalio.exceptions import WorkflowAlreadyStartedError
 
 from aieos.core.settings import TemporalSettings
 from aieos.observability.telemetry import temporal_interceptors
-from aieos.orchestration.models import ApprovalDecisionSignal, ClarificationAnswers, StartDeliveryInput
+from aieos.orchestration.models import (
+    ApprovalDecisionSignal,
+    ClarificationAnswers,
+    DeliveryStatus,
+    StartDeliveryInput,
+)
 from aieos.orchestration.workflows import AGENT_QUEUE, FeatureDeliveryWorkflow
 
 
@@ -21,6 +26,7 @@ class Orchestrator(Protocol):
     async def signal_approval(self, temporal_workflow_id: str, signal: ApprovalDecisionSignal) -> None: ...
     async def signal_clarification(self, temporal_workflow_id: str, answers: ClarificationAnswers) -> None: ...
     async def request_cancel(self, temporal_workflow_id: str, reason: str) -> None: ...
+    async def query_status(self, temporal_workflow_id: str) -> DeliveryStatus: ...
 
 
 async def connect(settings: TemporalSettings) -> Client:
@@ -65,3 +71,8 @@ class TemporalOrchestrator:
         await self._client.get_workflow_handle(temporal_workflow_id).signal(
             FeatureDeliveryWorkflow.cancel_requested, reason
         )
+
+    async def query_status(self, temporal_workflow_id: str) -> DeliveryStatus:
+        raw: Any = await self._client.get_workflow_handle(temporal_workflow_id).query(FeatureDeliveryWorkflow.status)
+        # A client without the pydantic data converter returns a plain dict; validate either way.
+        return raw if isinstance(raw, DeliveryStatus) else DeliveryStatus.model_validate(raw)

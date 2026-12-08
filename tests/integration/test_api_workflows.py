@@ -24,6 +24,7 @@ class FakeOrchestrator:
     def __init__(self) -> None:
         self.calls: list[tuple[str, str, Any]] = []
         self.fail_signals = False
+        self.questions: list[dict[str, Any]] = []
 
     async def start_delivery(self, tid: str, start: Any) -> None:
         self.calls.append(("start", tid, start))
@@ -38,6 +39,12 @@ class FakeOrchestrator:
 
     async def request_cancel(self, tid: str, reason: str) -> None:
         self.calls.append(("cancel", tid, reason))
+
+    async def query_status(self, tid: str) -> Any:
+        from aieos.orchestration.models import DeliveryStatus
+
+        self.calls.append(("query", tid, None))
+        return DeliveryStatus(phase="awaiting_input", current_step="requirements", open_questions=self.questions)
 
 
 @pytest.fixture(scope="module")
@@ -139,6 +146,29 @@ def test_clarification_only_when_waiting(env):
     sql(env, "UPDATE workflows SET status = 'awaiting_input' WHERE id = %s", (wf["id"],))
     assert env.client.post(url, json=body, headers=env.auth("wf-member")).status_code == 202
     assert env.orch.calls[-1][2].answers == {"Q-1": "CSV"}
+
+
+def test_open_questions(env):
+    wf = create(env).json()
+    url = f"/v1/orgs/{env.org}/workflows/{wf['id']}/questions"
+    r = env.client.get(url, headers=env.auth("wf-viewer"))
+    assert r.json() == {"workflow_status": "pending", "questions": []}
+    assert env.orch.calls[-1][0] != "query"  # not waiting: Temporal is not asked
+    sql(env, "UPDATE workflows SET status = 'awaiting_input' WHERE id = %s", (wf["id"],))
+    env.orch.questions = [
+        {"id": "Q-1", "question": "Which format?", "blocking": True, "why_it_matters": "changes the endpoint"},
+        {"id": "Q-2", "question": None},  # malformed entries are skipped
+    ]
+    try:
+        r = env.client.get(url, headers=env.auth("wf-viewer"))
+    finally:
+        env.orch.questions = []
+    assert r.status_code == 200
+    assert r.json()["questions"] == [
+        {"id": "Q-1", "question": "Which format?", "why_it_matters": "changes the endpoint", "blocking": True}
+    ]
+    other = env.client.get(f"/v1/orgs/{uuid.uuid4()}/workflows/{wf['id']}/questions", headers=env.auth("wf-viewer"))
+    assert other.status_code == 404
 
 
 def test_list_and_get(env):

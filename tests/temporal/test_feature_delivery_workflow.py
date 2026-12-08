@@ -338,3 +338,46 @@ async def test_trace_context_crosses_temporal_into_the_gateway(env: WorkflowEnvi
     assert seen == [trace_id]
     names = {s.name for s in cap.spans if s.context.trace_id == trace_id}
     assert any(n.startswith("RunActivity:execute_tool") for n in names), names
+
+
+@pytest.mark.asyncio
+@bounded
+async def test_orchestrator_exposes_open_questions_and_delivers_answers(env: WorkflowEnvironment) -> None:
+    """What the dashboard uses: query the blocking questions, answer them, the workflow moves on."""
+    from aieos.orchestration.client import TemporalOrchestrator
+    from aieos.orchestration.models import ClarificationAnswers, DeliveryOutcome
+
+    question = {"id": "Q-1", "question": "CSV or XLSX?", "blocking": True, "why_it_matters": "format"}
+
+    class AskingFakes(Fakes):
+        def __init__(self) -> None:
+            super().__init__()
+            self.requirement_inputs: list[dict[str, Any]] = []
+
+        @activity.defn(name="run_agent_step")
+        async def run_agent_step(self, request: AgentStepRequest) -> AgentStepResult:
+            if request.agent_key == "requirements":
+                self.requirement_inputs.append(dict(request.inputs))
+                asked = not request.inputs.get("clarifications")
+                output = {"open_questions": [question] if asked else []}
+                return AgentStepResult(status="completed", summary="ok", output=output, agent_run_id=uuid.uuid4())
+            return await Fakes.run_agent_step(self, request)
+
+    fakes = AskingFakes()
+    agent, gateway = workers(env, fakes)
+    orchestrator = TemporalOrchestrator(env.client)
+    tid = f"wf-{uuid.uuid4()}"
+    async with agent, gateway:
+        await orchestrator.start_delivery(tid, start_input())
+        handle = env.client.get_workflow_handle(tid)
+        await wait_for_phase(handle, "awaiting_input")
+        status = await orchestrator.query_status(tid)
+        assert status.open_questions == [question]
+        await orchestrator.signal_clarification(tid, ClarificationAnswers(answers={"Q-1": "CSV"}))
+        await wait_for_phase(handle, "awaiting_approval")
+        assert (await orchestrator.query_status(tid)).open_questions == []
+        await orchestrator.request_cancel(tid, "test done")
+        raw = await handle.result()  # untyped handle: a plain dict with this test client
+    outcome = raw if isinstance(raw, DeliveryOutcome) else DeliveryOutcome.model_validate(raw)
+    assert outcome.status == "cancelled"
+    assert fakes.requirement_inputs[-1]["clarifications"] == {"Q-1": "CSV"}
