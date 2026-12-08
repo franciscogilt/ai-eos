@@ -3,13 +3,16 @@
 Network     VPC over 2 AZs: public (ALB, NAT), private with egress (services), isolated (RDS).
 Data        RDS PostgreSQL 16 (encrypted, TLS forced, isolated subnets); S3 artifact bucket (KMS,
             TLS only, no public access, versioned). One customer-managed KMS key with rotation.
+Edge        Either a public ALB with an ACM certificate, or (`cloudfront`) CloudFront with its default
+            certificate in front of an internal ALB reached through a VPC origin.
+Identity    An external OIDC provider, or (`identity: cognito`) an Amazon Cognito user pool.
 Compute     ECS cluster.
-            - api: Fargate behind a public ALB (HTTPS when a certificate is configured).
+            - api: Fargate behind the ALB.
             - agents worker: Fargate, no inbound traffic, no S3 and no GitHub access (it reaches tools
-              only through the gateway, via Temporal).
-            - gateway worker: on a dedicated EC2 sandbox host, because sandboxes are Docker containers
-              (network none, read-only root, resource limits) started through the host's Docker socket.
-              It alone holds the GitHub App key and S3 write access.
+              only through the gateway, via Temporal); or, with `agents_location: local`, on an
+              operator's machine through an on-demand DB tunnel task.
+            - gateway worker: Fargate. It alone holds the GitHub App key and S3 write access, and starts
+              one Fargate task per code sandbox (isolated subnets, no AWS credentials).
             - one-off tasks: bootstrap-db, migrate, publish-agents.
 Secrets     Secrets Manager: RDS master (generated), owner and runtime DB passwords (generated), and
             empty placeholders for the GitHub App key, Temporal Cloud API key and model API keys that
@@ -28,6 +31,9 @@ from aws_cdk import (
     Stack,
 )
 from aws_cdk import aws_certificatemanager as acm
+from aws_cdk import aws_cloudfront as cloudfront
+from aws_cdk import aws_cloudfront_origins as origins
+from aws_cdk import aws_cognito as cognito
 from aws_cdk import aws_ec2 as ec2
 from aws_cdk import aws_ecr as ecr
 from aws_cdk import aws_ecs as ecs
@@ -229,13 +235,39 @@ class AieosStack(Stack):
             removal_policy=RemovalPolicy.RETAIN if cfg.production else RemovalPolicy.DESTROY,
         )
 
+        # ------------------------------------------------------------------ identity
+        self.user_pool: cognito.UserPool | None = None
+        if cfg.identity == "cognito":
+            self.user_pool = cognito.UserPool(
+                self,
+                "Users",
+                self_sign_up_enabled=False,  # an operator creates users (aws cognito-idp admin-create-user)
+                sign_in_aliases=cognito.SignInAliases(email=True),
+                feature_plan=cognito.FeaturePlan.ESSENTIALS,
+                mfa=cognito.Mfa.OPTIONAL,
+                mfa_second_factor=cognito.MfaSecondFactor(otp=True, sms=False),
+                password_policy=cognito.PasswordPolicy(min_length=12),
+                account_recovery=cognito.AccountRecovery.EMAIL_ONLY,
+                deletion_protection=cfg.production,
+                removal_policy=RemovalPolicy.RETAIN if cfg.production else RemovalPolicy.DESTROY,
+            )
+            self.user_pool_domain = self.user_pool.add_domain(
+                "LoginDomain",
+                cognito_domain=cognito.CognitoDomainOptions(domain_prefix=f"aieos-{cfg.name}-{self.account}"),
+            )
+            oidc_issuer = f"https://cognito-idp.{self.region}.amazonaws.com/{self.user_pool.user_pool_id}"
+            oidc_jwks_url = f"{oidc_issuer}/.well-known/jwks.json"
+        else:
+            oidc_issuer, oidc_jwks_url = cfg.oidc_issuer, cfg.oidc_jwks_url
+
         common_env = {
             **({"OTEL_EXPORTER_OTLP_ENDPOINT": f"http://127.0.0.1:{OTLP_HTTP_PORT}"} if cfg.tracing else {}),
             "ENVIRONMENT": cfg.name,
             "LOG_JSON": "true",
-            "OIDC_ISSUER": cfg.oidc_issuer,
-            "OIDC_AUDIENCE": cfg.oidc_audience,
-            "OIDC_JWKS_URL": cfg.oidc_jwks_url,
+            "OIDC_ISSUER": oidc_issuer,
+            "OIDC_JWKS_URL": oidc_jwks_url,
+            # With Cognito the audience is the app client, created after the edge (set below).
+            **({"OIDC_AUDIENCE": cfg.oidc_audience} if cfg.identity == "external" else {}),
             "TEMPORAL_ADDRESS": cfg.temporal_address,
             "TEMPORAL_NAMESPACE": cfg.temporal_namespace,
             "TEMPORAL_TLS": "true",
@@ -272,7 +304,8 @@ class AieosStack(Stack):
             desired_count=cfg.api_desired_count,
             cpu=512,
             memory_limit_mib=1024,
-            public_load_balancer=True,
+            public_load_balancer=not cfg.cloudfront,
+            open_listener=not cfg.cloudfront,  # behind CloudFront: only CloudFront may connect (below)
             certificate=certificate,
             redirect_http=certificate is not None,
             protocol=elbv2.ApplicationProtocol.HTTPS if certificate else elbv2.ApplicationProtocol.HTTP,
@@ -281,7 +314,11 @@ class AieosStack(Stack):
             task_image_options=ecs_patterns.ApplicationLoadBalancedTaskImageOptions(
                 image=platform_image,
                 container_port=8000,
-                environment={**common_env, **_ui_env(cfg), "OTEL_SERVICE_NAME": "aieos-api"},
+                environment={
+                    **common_env,
+                    **(_ui_env(cfg) if cfg.identity == "external" else {}),
+                    "OTEL_SERVICE_NAME": "aieos-api",
+                },
                 secrets=runtime_secrets,
                 log_driver=ecs.LogDrivers.aws_logs(stream_prefix="api", log_group=self.log_group),
             ),
@@ -294,6 +331,68 @@ class AieosStack(Stack):
         self._collector(api.task_definition, cfg, "api")
         self._db_access(api.service.connections)
         self.api = api
+
+        # ------------------------------------------------------------------ edge (HTTPS without a domain)
+        self.distribution: cloudfront.Distribution | None = None
+        if cfg.cloudfront:
+            api.load_balancer.connections.allow_from(
+                ec2.Peer.prefix_list(_managed_prefix_list(self, "CloudFrontPrefixList", CLOUDFRONT_ORIGIN_FACING)),
+                ec2.Port.tcp(80),
+                "CloudFront origin-facing servers only",
+            )
+            self.distribution = cloudfront.Distribution(
+                self,
+                "Edge",
+                comment=f"aieos-{cfg.name}",
+                default_behavior=cloudfront.BehaviorOptions(
+                    origin=origins.VpcOrigin.with_application_load_balancer(
+                        api.load_balancer, protocol_policy=cloudfront.OriginProtocolPolicy.HTTP_ONLY
+                    ),
+                    viewer_protocol_policy=cloudfront.ViewerProtocolPolicy.REDIRECT_TO_HTTPS,
+                    allowed_methods=cloudfront.AllowedMethods.ALLOW_ALL,
+                    # Nothing is cached, so the Authorization header can be forwarded to the API.
+                    cache_policy=cloudfront.CachePolicy.CACHING_DISABLED,
+                    origin_request_policy=cloudfront.OriginRequestPolicy.ALL_VIEWER_EXCEPT_HOST_HEADER,
+                ),
+                price_class=cloudfront.PriceClass.PRICE_CLASS_100,
+                http_version=cloudfront.HttpVersion.HTTP2_AND_3,
+            )
+        public_url = (
+            f"https://{self.distribution.distribution_domain_name}"
+            if self.distribution is not None
+            else f"{'https' if certificate else 'http'}://{api.load_balancer.load_balancer_dns_name}"
+        )
+
+        # ------------------------------------------------------------------ dashboard sign-in (Cognito)
+        oidc_audience = cfg.oidc_audience
+        if self.user_pool is not None:
+            client = self.user_pool.add_client(
+                "Dashboard",
+                generate_secret=False,  # a browser app: authorization code + PKCE, no client secret
+                auth_flows=cognito.AuthFlow(user_password=False, user_srp=False, admin_user_password=False),
+                o_auth=cognito.OAuthSettings(
+                    flows=cognito.OAuthFlows(authorization_code_grant=True, implicit_code_grant=False),
+                    scopes=[cognito.OAuthScope.OPENID, cognito.OAuthScope.EMAIL, cognito.OAuthScope.PROFILE],
+                    callback_urls=[f"{public_url}/ui/"],
+                    logout_urls=[f"{public_url}/ui/"],
+                ),
+                access_token_validity=Duration.hours(1),
+                id_token_validity=Duration.hours(1),
+                refresh_token_validity=Duration.hours(12),
+                prevent_user_existence_errors=True,
+            )
+            oidc_audience = client.user_pool_client_id
+            common_env["OIDC_AUDIENCE"] = oidc_audience
+            container = api.task_definition.default_container
+            assert container is not None
+            for key, value in {
+                "OIDC_AUDIENCE": oidc_audience,
+                "OIDC_AUDIENCE_CLAIM": "client_id",  # Cognito access tokens carry client_id, not aud
+                "OIDC_UI_CLIENT_ID": oidc_audience,
+                "OIDC_UI_SCOPES": "openid email profile",
+                "OIDC_UI_EXTRA_ORIGINS": self.user_pool_domain.base_url(),  # the token endpoint's origin
+            }.items():
+                container.add_environment(key, value)
 
         # ------------------------------------------------------------------ agents worker (no inbound)
         self.agents: ecs.FargateService | None = None
@@ -478,7 +577,7 @@ class AieosStack(Stack):
         self.deploy_role = self._deploy_role(cfg)
 
         for name, value in {
-            "ApiUrl": f"{'https' if certificate else 'http'}://{api.load_balancer.load_balancer_dns_name}",
+            "ApiUrl": public_url,
             "ClusterName": self.cluster.cluster_name,
             "PlatformRepo": self.platform_repo.repository_uri,
             "SandboxRepo": self.sandbox_repo.repository_uri,
@@ -490,9 +589,10 @@ class AieosStack(Stack):
             "TemporalApiKeySecret": self.temporal_key.secret_arn,
             "TemporalAddress": cfg.temporal_address,
             "TemporalNamespace": cfg.temporal_namespace,
-            "OidcIssuer": cfg.oidc_issuer,
-            "OidcAudience": cfg.oidc_audience,
-            "OidcJwksUrl": cfg.oidc_jwks_url,
+            "OidcIssuer": oidc_issuer,
+            "OidcAudience": oidc_audience,
+            "OidcJwksUrl": oidc_jwks_url,
+            **({"UserPoolId": self.user_pool.user_pool_id} if self.user_pool is not None else {}),
             **({"ModelApiKeysSecret": self.model_keys.secret_arn} if self.model_keys is not None else {}),
             **(
                 {
@@ -638,6 +738,29 @@ def _ui_env(cfg: EnvConfig) -> dict[str, str]:
         "OIDC_UI_EXTRA_ORIGINS": cfg.oidc_ui_extra_origins,
     }
     return {k: v for k, v in values.items() if v}
+
+
+CLOUDFRONT_ORIGIN_FACING = "com.amazonaws.global.cloudfront.origin-facing"
+
+
+def _managed_prefix_list(stack: Stack, construct_id: str, name: str) -> str:
+    """An AWS-managed prefix list id by name, resolved at deploy time (ids differ per region)."""
+    from aws_cdk import custom_resources as cr
+
+    lookup = cr.AwsCustomResource(
+        stack,
+        construct_id,
+        on_update=cr.AwsSdkCall(
+            service="EC2",
+            action="describeManagedPrefixLists",
+            parameters={"Filters": [{"Name": "prefix-list-name", "Values": [name]}]},
+            physical_resource_id=cr.PhysicalResourceId.of(f"{construct_id}-{stack.region}"),
+            output_paths=["PrefixLists.0.PrefixListId"],
+        ),
+        policy=cr.AwsCustomResourcePolicy.from_sdk_calls(resources=cr.AwsCustomResourcePolicy.ANY_RESOURCE),
+        install_latest_aws_sdk=False,
+    )
+    return lookup.get_response_field("PrefixLists.0.PrefixListId")
 
 
 def _retention(days: int) -> logs.RetentionDays:

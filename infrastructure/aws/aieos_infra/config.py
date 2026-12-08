@@ -13,11 +13,14 @@ _PLACEHOLDER = re.compile(r"REPLACE")
 class EnvConfig:
     name: str  # staging | production
     github_repository: str  # owner/repo allowed to deploy through OIDC
-    oidc_issuer: str
-    oidc_audience: str
-    oidc_jwks_url: str
     temporal_address: str
     temporal_namespace: str
+    # "external": an OIDC provider you run (set oidc_issuer/audience/jwks_url).
+    # "cognito": the stack creates an Amazon Cognito user pool and the dashboard's app client.
+    identity: str = "external"
+    oidc_issuer: str = ""
+    oidc_audience: str = ""
+    oidc_jwks_url: str = ""
     certificate_arn: str | None = None  # ACM certificate for the API's HTTPS listener
     github_app_id: str | None = None  # not secret; the private key is in Secrets Manager
     db_instance_class: str = "t4g.micro"
@@ -34,6 +37,9 @@ class EnvConfig:
     # "local": it runs on an operator's machine (coding-CLI subscriptions, no API keys in AWS) and
     # reaches the private database through an on-demand SSM tunnel task (see infrastructure/aws/local_agents.py).
     agents_location: str = "cloud"
+    # HTTPS without a domain: CloudFront (default *.cloudfront.net certificate) in front of an internal
+    # ALB reached through a CloudFront VPC origin; the ALB has no public address.
+    cloudfront: bool = False
     # Traces to AWS X-Ray through an ADOT collector sidecar in the API, agents and gateway tasks.
     tracing: bool = False
     create_github_oidc_provider: bool = True
@@ -56,18 +62,26 @@ def load(name: str, context: dict[str, Any] | None) -> EnvConfig:
         k
         for k in (
             "github_repository",
-            "oidc_issuer",
-            "oidc_audience",
-            "oidc_jwks_url",
             "temporal_address",
             "temporal_namespace",
+            *(
+                ("oidc_issuer", "oidc_audience", "oidc_jwks_url")
+                if context.get("identity", "external") == "external"
+                else ()
+            ),
         )
         if not getattr(cfg, k) or _PLACEHOLDER.search(str(getattr(cfg, k)))
     ]
     if missing:
         raise ValueError(f"aieos:{name}: set these in cdk.json before synthesizing: {', '.join(missing)}")
-    if cfg.production and not cfg.certificate_arn:
-        raise ValueError("production needs certificate_arn: the API is served over HTTPS only")
+    if cfg.identity not in ("external", "cognito"):
+        raise ValueError("identity must be external or cognito")
+    if cfg.production and not (cfg.certificate_arn or cfg.cloudfront):
+        raise ValueError("production needs certificate_arn or cloudfront: the API is served over HTTPS only")
+    if cfg.cloudfront and cfg.certificate_arn:
+        raise ValueError("use either cloudfront or certificate_arn, not both")
+    if cfg.identity == "cognito" and not cfg.cloudfront:
+        raise ValueError("identity=cognito needs cloudfront: the sign-in redirect must be an HTTPS address")
     if cfg.agents_location not in ("cloud", "local"):
         raise ValueError("agents_location must be cloud or local")
     if not re.fullmatch(r"[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+", cfg.github_repository):

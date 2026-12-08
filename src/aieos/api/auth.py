@@ -3,6 +3,10 @@
 Asymmetric algorithms only; the allowed list is checked against the token header
 before any key lookup, so `alg: none` and HS256-with-public-key confusion are
 rejected up front. iss, aud, exp, iat and sub are mandatory.
+
+Amazon Cognito access tokens carry no `aud`: with `audience_claim="client_id"` the audience is
+checked against the `client_id` claim instead (still mandatory, still exact), and `token_use`
+must be "access", so a Cognito ID token is never accepted as an API credential.
 """
 
 from __future__ import annotations
@@ -32,9 +36,20 @@ class VerifiedToken:
 
 
 class TokenVerifier:
-    def __init__(self, *, issuer: str, audience: str, algorithms: tuple[str, ...], resolve_key: KeyResolver):
+    def __init__(
+        self,
+        *,
+        issuer: str,
+        audience: str,
+        algorithms: tuple[str, ...],
+        resolve_key: KeyResolver,
+        audience_claim: str = "aud",
+    ):
+        if audience_claim not in ("aud", "client_id"):
+            raise ValueError("audience_claim must be aud or client_id")
         self._issuer = issuer
         self._audience = audience
+        self._audience_claim = audience_claim
         self._algorithms = algorithms
         self._resolve_key = resolve_key
 
@@ -47,19 +62,25 @@ class TokenVerifier:
             raise AuthenticationError("token algorithm not allowed")
         key = self._resolve_key(token, header)
         try:
+            by_aud = self._audience_claim == "aud"
             claims: dict[str, Any] = jwt.decode(
                 token,
                 key=key,
                 algorithms=list(self._algorithms),
-                audience=self._audience,
+                audience=self._audience if by_aud else None,
                 issuer=self._issuer,
                 leeway=LEEWAY_SECONDS,
-                options={"require": ["exp", "iat", "iss", "aud", "sub"]},
+                options={
+                    "require": ["exp", "iat", "iss", "sub", "aud" if by_aud else "client_id"],
+                    "verify_aud": by_aud,
+                },
             )
         except jwt.ExpiredSignatureError:
             raise AuthenticationError("token expired") from None
         except jwt.PyJWTError:
             raise AuthenticationError("invalid token") from None
+        if not by_aud and (claims.get("client_id") != self._audience or claims.get("token_use") != "access"):
+            raise AuthenticationError("invalid token")
         sub = claims["sub"]
         if not isinstance(sub, str) or not sub or len(sub) > 255:
             raise AuthenticationError("invalid subject")

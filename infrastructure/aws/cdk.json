@@ -3,12 +3,10 @@
   "context": {
     "aieos:staging": {
       "github_repository": "franciscogilt/ai-eos",
-      "oidc_issuer": "REPLACE_oidc_issuer_url",
-      "oidc_audience": "REPLACE_oidc_audience",
-      "oidc_jwks_url": "REPLACE_oidc_jwks_url",
+      "identity": "cognito",
+      "cloudfront": true,
       "temporal_address": "REPLACE_namespace.account.tmprl.cloud:7233",
       "temporal_namespace": "REPLACE_namespace.account",
-      "certificate_arn": null,
       "db_instance_class": "t4g.micro",
       "nat_gateways": 1,
       "agents_location": "local"
@@ -28,6 +26,8 @@
       "create_github_oidc_provider": false
     },
     "@aws-cdk/aws-iam:minimizePolicies": true,
-    "@aws-cdk/core:target-partitions": ["aws"]
+    "@aws-cdk/core:target-partitions": [
+      "aws"
+    ]
   }
 }
