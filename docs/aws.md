@@ -46,7 +46,7 @@ endpoints. Sandbox tasks cost only while they run. Check current AWS prices for 
 5. Fill the placeholder secrets in Secrets Manager. The stack outputs list their ARNs.
    - `GitHubAppKey`: the PEM.
    - `TemporalApiKey`.
-   - `ModelApiKeys`: JSON with the keys you use.
+   - `ModelApiKeys`: JSON with the keys you use (only with `"agents_location": "cloud"`).
 6. In GitHub → Settings → Environments → `staging`:
    - add required reviewers;
    - set the variables `AWS_REGION` and `AWS_DEPLOY_ROLE_ARN` (the `DeployRoleArn` output).
@@ -56,6 +56,28 @@ Actions → **deploy** → choose the environment. On the first run, tick `boots
 1. builds and pushes the two images (platform and sandbox), tagged with the commit SHA;
 2. runs `cdk deploy` with that tag;
 3. runs the admin task: `bootstrap-db` (first time only), `alembic upgrade head`, then `publish-agents`.
+
+## Agents on your machine (`agents_location: local`)
+Staging ships with `"agents_location": "local"`. The agents worker does not run in AWS and no model API keys
+are stored there. It runs on your computer with your coding-CLI subscriptions (see `docs/local-models.md`)
+and connects to:
+- Temporal Cloud, with the API key from Secrets Manager;
+- the private database, through an on-demand **tunnel task**: a Fargate task with ECS Exec and no other AWS
+  permission. Your machine opens an SSM port forward through it to RDS. Nothing listens on the internet, and
+  the database stays private. The task stops on its own after 12 hours.
+
+Run it (needs AWS CLI v2, the Session Manager plugin, and credentials that can run/stop that task, use ECS Exec
+on it and read the `DbApiPassword` and `TemporalApiKey` secrets):
+
+```
+uv run python infrastructure/aws/local_agents.py --env staging --profile <your-profile>
+```
+
+Ctrl+C stops the worker, closes the forward and stops the tunnel task. Secrets stay in memory and go only to the
+worker process. Workflows wait (Temporal keeps them) while the worker is off and continue when it comes back.
+
+With `"agents_location": "cloud"` the stack runs the agents worker on Fargate instead and creates the
+`ModelApiKeys` secret for API keys.
 
 ## Traces (optional)
 With `"tracing": true`, the API, agents and gateway tasks each get an ADOT collector sidecar

@@ -30,6 +30,10 @@ class EnvConfig:
     oidc_ui_client_id: str | None = None
     oidc_ui_audience: str | None = None
     oidc_ui_extra_origins: str | None = None  # comma-separated, when the token endpoint is on another origin
+    # "cloud": the agents worker runs on Fargate with model API keys from Secrets Manager.
+    # "local": it runs on an operator's machine (coding-CLI subscriptions, no API keys in AWS) and
+    # reaches the private database through an on-demand SSM tunnel task (see infrastructure/aws/local_agents.py).
+    agents_location: str = "cloud"
     # Traces to AWS X-Ray through an ADOT collector sidecar in the API, agents and gateway tasks.
     tracing: bool = False
     create_github_oidc_provider: bool = True
@@ -64,6 +68,8 @@ def load(name: str, context: dict[str, Any] | None) -> EnvConfig:
         raise ValueError(f"aieos:{name}: set these in cdk.json before synthesizing: {', '.join(missing)}")
     if cfg.production and not cfg.certificate_arn:
         raise ValueError("production needs certificate_arn: the API is served over HTTPS only")
+    if cfg.agents_location not in ("cloud", "local"):
+        raise ValueError("agents_location must be cloud or local")
     if not re.fullmatch(r"[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+", cfg.github_repository):
         raise ValueError("github_repository must be owner/repo")
     return cfg
