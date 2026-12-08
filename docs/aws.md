@@ -104,6 +104,19 @@ worker process. Workflows wait (Temporal keeps them) while the worker is off and
 With `"agents_location": "cloud"` the stack runs the agents worker on Fargate instead and creates the
 `ModelApiKeys` secret for API keys.
 
+## Pausing to save money
+```
+uv run python infrastructure/aws/pause.py pause  --env staging --stop-db   # services to 0, DB stopped
+uv run python infrastructure/aws/pause.py resume --env staging             # DB started, services back
+uv run python infrastructure/aws/pause.py status --env staging
+```
+While paused, you still pay for the NAT gateway, the load balancer, the two ECR interface endpoints,
+KMS, Secrets Manager and the DB storage. Without `--stop-db`, the DB instance also keeps running. AWS starts a
+stopped database again after 7 days, so a longer pause needs `pause --stop-db` again. Workflows in
+progress wait in Temporal and continue after `resume`. Resume before deploying: a deploy sets the
+services back to their configured counts, and they fail if the database is stopped. Production is refused
+unless you pass `--allow-production`.
+
 ## Traces (optional)
 With `"tracing": true`, the API, agents and gateway tasks each get an ADOT collector sidecar
 (`aws-otel-collector`, pinned version). It listens only on the task's loopback (`127.0.0.1:4318`) and
