@@ -345,7 +345,7 @@ async def test_trace_context_crosses_temporal_into_the_gateway(env: WorkflowEnvi
 async def test_orchestrator_exposes_open_questions_and_delivers_answers(env: WorkflowEnvironment) -> None:
     """What the dashboard uses: query the blocking questions, answer them, the workflow moves on."""
     from aieos.orchestration.client import TemporalOrchestrator
-    from aieos.orchestration.models import ClarificationAnswers
+    from aieos.orchestration.models import ClarificationAnswers, DeliveryOutcome
 
     question = {"id": "Q-1", "question": "CSV or XLSX?", "blocking": True, "why_it_matters": "format"}
 
@@ -377,6 +377,7 @@ async def test_orchestrator_exposes_open_questions_and_delivers_answers(env: Wor
         await wait_for_phase(handle, "awaiting_approval")
         assert (await orchestrator.query_status(tid)).open_questions == []
         await orchestrator.request_cancel(tid, "test done")
-        outcome = await handle.result()
+        raw = await handle.result()  # untyped handle: a plain dict with this test client
+    outcome = raw if isinstance(raw, DeliveryOutcome) else DeliveryOutcome.model_validate(raw)
     assert outcome.status == "cancelled"
     assert fakes.requirement_inputs[-1]["clarifications"] == {"Q-1": "CSV"}
