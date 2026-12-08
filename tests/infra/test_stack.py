@@ -322,3 +322,61 @@ def test_dashboard_sign_in_settings_reach_the_api_only():
     assert api_env["OIDC_UI_EXTRA_ORIGINS"] == "https://login.example.com"
     assert "OIDC_UI_AUDIENCE" not in api_env
     assert "OIDC_UI_CLIENT_ID" not in env_of(task_def(t, "agents"), "agents")
+
+
+def test_cloud_agents_by_default(staging):
+    assert task_def(staging, "agents")
+    assert "ModelApiKeys" in json.dumps(resources(staging, "AWS::SecretsManager::Secret"))
+    assert not [
+        r
+        for r in resources(staging, "AWS::ECS::TaskDefinition").values()
+        if any(d["Name"] == "tunnel" for d in r["Properties"]["ContainerDefinitions"])
+    ]
+
+
+def test_local_agents_leave_no_agents_service_or_model_keys_in_aws():
+    t = synth(agents_location="local")
+    names = [
+        d["Name"]
+        for r in resources(t, "AWS::ECS::TaskDefinition").values()
+        for d in r["Properties"]["ContainerDefinitions"]
+    ]
+    assert "agents" not in names and "tunnel" in names
+    assert not [s for s in resources(t, "AWS::ECS::Service") if "Agents" in s]
+    assert "ModelApiKeys" not in json.dumps(resources(t, "AWS::SecretsManager::Secret"))
+
+    tunnel = task_def(t, "tunnel")
+    container = tunnel["Properties"]["ContainerDefinitions"][0]
+    assert container["EntryPoint"] == ["sleep"] and container["Command"] == ["43200"]  # stops on its own
+    assert "Secrets" not in container and "Environment" not in container  # holds no credentials
+    policy = policy_text_for_role(t, "DbTunnelTaskTaskRole")
+    assert "ssmmessages:OpenDataChannel" in policy
+    for forbidden in ("s3:", "secretsmanager:", "ecs:", "iam:"):
+        assert forbidden not in policy
+
+    # The database accepts the tunnel's security group on 5432, and is still not public.
+    ingress = [
+        r["Properties"]
+        for r in resources(t, "AWS::EC2::SecurityGroupIngress").values()
+        if "DbTunnelSg" in json.dumps(r["Properties"].get("SourceSecurityGroupId"))
+    ]
+    assert [(i["FromPort"], i["ToPort"]) for i in ingress] == [(5432, 5432)]
+    db = next(iter(resources(t, "AWS::RDS::DBInstance").values()))["Properties"]
+    assert db.get("PubliclyAccessible") is False
+
+    outputs = t.find_outputs("*")
+    for key in (
+        "DbTunnelTaskDefinition",
+        "DbTunnelSecurityGroup",
+        "DbEndpoint",
+        "DbApiPasswordSecret",
+        "TemporalAddress",
+        "OidcIssuer",
+    ):
+        assert f"{key}Output" in outputs
+    assert "ModelApiKeysSecretOutput" not in outputs
+
+
+def test_agents_location_is_validated():
+    with pytest.raises(ValueError, match="agents_location"):
+        load("staging", {**CONTEXT, "agents_location": "mars"})

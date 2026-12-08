@@ -10,7 +10,8 @@
       "temporal_namespace": "REPLACE_namespace.account",
       "certificate_arn": null,
       "db_instance_class": "t4g.micro",
-      "nat_gateways": 1
+      "nat_gateways": 1,
+      "agents_location": "local"
     },
     "aieos:production": {
       "github_repository": "franciscogilt/ai-eos",

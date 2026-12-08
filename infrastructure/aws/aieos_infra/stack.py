@@ -195,8 +195,13 @@ class AieosStack(Stack):
         self.api_pw = generated("DbApiPassword", "aieos_api: runtime role (member of aieos_app, subject to RLS)")
         self.github_key = operator_filled("GitHubAppKey", "GitHub App private key (PEM), read by the gateway only")
         self.temporal_key = operator_filled("TemporalApiKey", "Temporal Cloud API key")
-        self.model_keys = operator_filled(
-            "ModelApiKeys", 'JSON: {"ANTHROPIC_API_KEY": "...", "GEMINI_API_KEY": "...", "OPENAI_API_KEY": "..."}'
+        cloud_agents = cfg.agents_location == "cloud"
+        self.model_keys = (
+            operator_filled(
+                "ModelApiKeys", 'JSON: {"ANTHROPIC_API_KEY": "...", "GEMINI_API_KEY": "...", "OPENAI_API_KEY": "..."}'
+            )
+            if cloud_agents
+            else None  # local agents use the operator's coding CLIs: no model API keys in AWS
         )
 
         # ------------------------------------------------------------------ images and cluster
@@ -247,10 +252,14 @@ class AieosStack(Stack):
             "DB_PASSWORD": ecs.Secret.from_secrets_manager(self.api_pw),
             "TEMPORAL_API_KEY": ecs.Secret.from_secrets_manager(self.temporal_key),
         }
-        model_secrets = {
-            name: ecs.Secret.from_secrets_manager(self.model_keys, name)
-            for name in ("ANTHROPIC_API_KEY", "GEMINI_API_KEY", "OPENAI_API_KEY")
-        }
+        model_secrets = (
+            {
+                name: ecs.Secret.from_secrets_manager(self.model_keys, name)
+                for name in ("ANTHROPIC_API_KEY", "GEMINI_API_KEY", "OPENAI_API_KEY")
+            }
+            if self.model_keys is not None
+            else {}
+        )
 
         # ------------------------------------------------------------------ api (public, behind the ALB)
         certificate = (
@@ -287,28 +296,33 @@ class AieosStack(Stack):
         self.api = api
 
         # ------------------------------------------------------------------ agents worker (no inbound)
-        agents_td = ecs.FargateTaskDefinition(self, "AgentsTask", cpu=1024, memory_limit_mib=2048)
-        agents_td.add_container(
-            "agents",
-            image=platform_image,
-            entry_point=["aieos-worker"],
-            command=["agents"],
-            environment={**common_env, "OTEL_SERVICE_NAME": "aieos-agents"},
-            secrets={**runtime_secrets, **model_secrets},
-            logging=ecs.LogDrivers.aws_logs(stream_prefix="agents", log_group=self.log_group),
-            readonly_root_filesystem=True,
-        )
-        self._collector(agents_td, cfg, "agents")
-        self.agents = ecs.FargateService(
-            self,
-            "Agents",
-            cluster=self.cluster,
-            task_definition=agents_td,
-            desired_count=cfg.agents_desired_count if running is None else running,
-            vpc_subnets=ec2.SubnetSelection(subnet_type=ec2.SubnetType.PRIVATE_WITH_EGRESS),
-            circuit_breaker=ecs.DeploymentCircuitBreaker(rollback=True),
-        )
-        self._db_access(self.agents.connections)
+        self.agents: ecs.FargateService | None = None
+        self.tunnel_td: ecs.FargateTaskDefinition | None = None
+        if cloud_agents:
+            agents_td = ecs.FargateTaskDefinition(self, "AgentsTask", cpu=1024, memory_limit_mib=2048)
+            agents_td.add_container(
+                "agents",
+                image=platform_image,
+                entry_point=["aieos-worker"],
+                command=["agents"],
+                environment={**common_env, "OTEL_SERVICE_NAME": "aieos-agents"},
+                secrets={**runtime_secrets, **model_secrets},
+                logging=ecs.LogDrivers.aws_logs(stream_prefix="agents", log_group=self.log_group),
+                readonly_root_filesystem=True,
+            )
+            self._collector(agents_td, cfg, "agents")
+            self.agents = ecs.FargateService(
+                self,
+                "Agents",
+                cluster=self.cluster,
+                task_definition=agents_td,
+                desired_count=cfg.agents_desired_count if running is None else running,
+                vpc_subnets=ec2.SubnetSelection(subnet_type=ec2.SubnetType.PRIVATE_WITH_EGRESS),
+                circuit_breaker=ecs.DeploymentCircuitBreaker(rollback=True),
+            )
+            self._db_access(self.agents.connections)
+        else:
+            self._db_tunnel(platform_image)
 
         # ------------------------------------------------------------------ code sandboxes (one Fargate task each)
         self.sandbox_sg = ec2.SecurityGroup(
@@ -474,9 +488,51 @@ class AieosStack(Stack):
             "DeployRoleArn": self.deploy_role.role_arn,
             "GitHubAppKeySecret": self.github_key.secret_arn,
             "TemporalApiKeySecret": self.temporal_key.secret_arn,
-            "ModelApiKeysSecret": self.model_keys.secret_arn,
+            "TemporalAddress": cfg.temporal_address,
+            "TemporalNamespace": cfg.temporal_namespace,
+            "OidcIssuer": cfg.oidc_issuer,
+            "OidcAudience": cfg.oidc_audience,
+            "OidcJwksUrl": cfg.oidc_jwks_url,
+            **({"ModelApiKeysSecret": self.model_keys.secret_arn} if self.model_keys is not None else {}),
+            **(
+                {
+                    "DbTunnelTaskDefinition": self.tunnel_td.task_definition_arn,
+                    "DbTunnelSecurityGroup": self.tunnel_sg.security_group_id,
+                    "DbEndpoint": self.db.db_instance_endpoint_address,
+                    "DbApiPasswordSecret": self.api_pw.secret_arn,
+                }
+                if self.tunnel_td is not None
+                else {}
+            ),
         }.items():
             CfnOutput(self, f"{name}Output", value=value)
+
+    def _db_tunnel(self, image: ecs.ContainerImage) -> None:
+        """On-demand task an operator starts to reach the private database from their machine through
+        SSM port forwarding (ECS Exec). Nothing listens on the internet; the database stays private.
+        It sleeps at most 12 hours, then stops on its own."""
+        self.tunnel_sg = ec2.SecurityGroup(self, "DbTunnelSg", vpc=self.vpc, description="On-demand DB tunnel")
+        self._db_access(ec2.Connections(security_groups=[self.tunnel_sg]))
+        self.tunnel_td = ecs.FargateTaskDefinition(self, "DbTunnelTask", cpu=256, memory_limit_mib=512)
+        self.tunnel_td.add_container(
+            "tunnel",
+            image=image,
+            entry_point=["sleep"],
+            command=["43200"],
+            logging=ecs.LogDrivers.aws_logs(stream_prefix="tunnel", log_group=self.log_group),
+        )
+        # ECS Exec needs only these, on the task role; the task holds no other AWS permission.
+        self.tunnel_td.add_to_task_role_policy(
+            iam.PolicyStatement(
+                actions=[
+                    "ssmmessages:CreateControlChannel",
+                    "ssmmessages:CreateDataChannel",
+                    "ssmmessages:OpenControlChannel",
+                    "ssmmessages:OpenDataChannel",
+                ],
+                resources=["*"],
+            )
+        )
 
     def _collector(self, task_definition: ecs.TaskDefinition, cfg: EnvConfig, name: str) -> None:
         """ADOT collector sidecar: OTLP/HTTP on the task's loopback only, exported to X-Ray.
