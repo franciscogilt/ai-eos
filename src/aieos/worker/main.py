@@ -22,6 +22,7 @@ from aieos.core.logging import configure_logging, get_logger
 from aieos.core.settings import (
     GitHubSettings,
     ModelRoutingSettings,
+    NotificationSettings,
     SandboxSettings,
     Settings,
     StorageSettings,
@@ -32,8 +33,10 @@ from aieos.gateway.activities import GatewayActivities
 from aieos.gateway.catalog import load_catalog
 from aieos.gateway.github_handlers import GitHubTools
 from aieos.gateway.handlers import artifact_handlers
+from aieos.gateway.notify import NotificationSender
 from aieos.gateway.sandbox_handlers import sandbox_handlers
 from aieos.gateway.service import ToolGateway
+from aieos.integrations.email import EmailTransport, LogTransport, SesTransport
 from aieos.integrations.github.app import GitHubApp
 from aieos.observability.telemetry import setup_tracing
 from aieos.orchestration.activities import OrchestrationActivities
@@ -61,6 +64,7 @@ async def _run(kind: str, engineering: Path) -> None:
         environment=settings.environment,
         otlp_endpoint=settings.otel_exporter_otlp_endpoint,
     )
+    background: list[asyncio.Task[None]] = []
     db = Database(
         settings.database_url.get_secret_value(),
         pool_size=settings.db_pool_size,
@@ -132,6 +136,9 @@ async def _run(kind: str, engineering: Path) -> None:
             handlers |= sandbox_handlers(sandboxes, store, snapshot=github.snapshot_for if github else None)
         gateway = ToolGateway(db, load_catalog(engineering / "tool-catalog.yaml"), handlers)
         worker = Worker(client, task_queue=GATEWAY_QUEUE, activities=GatewayActivities(gateway, sandboxes).all())
+        sender = _notification_sender(db)
+        if sender is not None:
+            background.append(asyncio.create_task(sender.run_forever()))
     stop = asyncio.Event()
     loop = asyncio.get_running_loop()
     for sig in (signal.SIGTERM, signal.SIGINT):
@@ -139,10 +146,23 @@ async def _run(kind: str, engineering: Path) -> None:
     log.info("worker.started", kind=kind)
     async with worker:
         await stop.wait()  # graceful: in-flight activities finish or are retried elsewhere
+    for task in background:
+        task.cancel()
     await db.dispose()
     if provider is not None:
         provider.shutdown()  # flush spans still in the batch queue
     log.info("worker.stopped", kind=kind)
+
+
+def _notification_sender(db: Database) -> NotificationSender | None:
+    settings = NotificationSettings()
+    if settings.notify_backend == "none":
+        return None
+    transport: EmailTransport = (
+        SesTransport(str(settings.notify_from)) if settings.notify_backend == "ses" else LogTransport()
+    )
+    log.info("notifications.enabled", backend=settings.notify_backend)
+    return NotificationSender(db, transport, public_url=settings.public_url, max_attempts=settings.notify_max_attempts)
 
 
 def main(argv: list[str] | None = None) -> int:

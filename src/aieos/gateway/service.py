@@ -330,6 +330,14 @@ class ToolGateway:
             target_id=str(approval_id),
             payload={"tool": req.tool_name, "level": int(tool.level)},
         )
+        await repo.enqueue_notification(
+            conn,
+            org_id=req.org_id,
+            kind="approval_requested",
+            workflow_id=req.workflow_id,
+            dedupe_key=str(approval_id),
+            payload={"approval_id": str(approval_id), "tool": req.tool_name, "level": int(tool.level)},
+        )
         return approval_id
 
     async def _upsert(
