@@ -469,3 +469,11 @@ def test_edge_and_identity_validation(over, msg):
 def test_external_identity_still_needs_oidc_settings():
     with pytest.raises(ValueError, match="oidc_issuer"):
         load("staging", {k: v for k, v in CONTEXT.items() if k != "oidc_issuer"})
+
+
+def test_pause_script_finds_what_it_needs_in_the_outputs(staging):
+    outputs = staging.find_outputs("*")
+    for key in ("ClusterName", "ApiServiceName", "GatewayServiceName", "DbInstanceId", "AgentsServiceName"):
+        assert f"{key}Output" in outputs
+    local = synth(agents_location="local").find_outputs("*")
+    assert "AgentsServiceNameOutput" not in local and "ApiServiceNameOutput" in local
