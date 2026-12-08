@@ -28,9 +28,10 @@ from dataclasses import dataclass
 from typing import Any
 from uuid import UUID
 
+from botocore.exceptions import BotoCoreError, ClientError
 from sqlalchemy import text
 
-from aieos.artifacts.store import ArtifactStore
+from aieos.artifacts.store import ArtifactIntegrityError, ArtifactStore, ArtifactTooLargeError
 from aieos.core.logging import get_logger
 from aieos.gateway.handlers import Handler, ToolContext, ToolFailedError, ToolInputError, ToolTransientError
 from aieos.gateway.sandbox_handlers import apply_patch
@@ -40,6 +41,17 @@ from aieos.persistence.db import Database
 from aieos.sandbox.base import SandboxError, SandboxKey, SandboxManager
 
 log = get_logger(__name__)
+
+# Reading a stored snapshot: S3 errors, a failed integrity check, or an unreadable archive.
+_STORED_SNAPSHOT_ERRORS = (
+    ArtifactIntegrityError,
+    ClientError,
+    BotoCoreError,
+    OSError,
+    EOFError,
+    ValueError,
+    tarfile.TarError,
+)
 
 _BRANCH_PART = re.compile(r"^[A-Za-z0-9_-][A-Za-z0-9._-]{0,99}$")
 _PUSH_NAMESPACE = uuid.UUID("6f1c1d1e-4b0a-4f57-9a43-5b2f3b8f2a11")
@@ -220,28 +232,74 @@ class GitHubTools:
             raise ToolFailedError(str(exc)) from None
 
     # ------------------------------------------------------------------ snapshots
-    async def _snapshot(self, wr: WorkflowRepo) -> RepoSnapshot:
+    async def _snapshot(self, wr: WorkflowRepo, org_id: UUID, workflow_id: UUID) -> RepoSnapshot:
+        """The workflow's repository at its pinned base commit: memory, then the artifact store, then GitHub.
+
+        The stored copy lets a restarted gateway worker skip the GitHub download. It is a cache: if it
+        is missing, fails its integrity check or cannot be read, the snapshot is downloaded again."""
         key = (wr.repo.full_name, wr.base_sha)
         if key in self._cache:
             self._cache.move_to_end(key)
             return self._cache[key]
-        raw = await self._github(self._app.repo(wr.repo).tarball(wr.base_sha, max_bytes=MAX_SNAPSHOT_BYTES))
-        try:
-            snap = RepoSnapshot(raw)
-        except (OSError, EOFError, ValueError, tarfile.TarError) as exc:
-            raise ToolFailedError(f"repository snapshot could not be used: {exc}") from None
+        snap = await self._stored_snapshot(org_id, workflow_id)
+        if snap is None:
+            raw = await self._github(self._app.repo(wr.repo).tarball(wr.base_sha, max_bytes=MAX_SNAPSHOT_BYTES))
+            try:
+                snap = RepoSnapshot(raw)
+            except (OSError, EOFError, ValueError, tarfile.TarError) as exc:
+                raise ToolFailedError(f"repository snapshot could not be used: {exc}") from None
+            await self._store_snapshot(org_id, workflow_id, raw)
         self._cache[key] = snap
         while sum(s.size for s in self._cache.values()) > self._cache_bytes and len(self._cache) > 1:
             self._cache.popitem(last=False)
         return snap
 
+    async def _stored_snapshot(self, org_id: UUID, workflow_id: UUID) -> RepoSnapshot | None:
+        async with self._db.tenant(org_id) as conn:
+            artifact_id = (
+                await conn.execute(
+                    text(
+                        """SELECT id FROM artifacts WHERE workflow_id = :wf AND kind = 'repo_snapshot'
+                           ORDER BY created_at DESC LIMIT 1"""
+                    ),
+                    {"wf": workflow_id},
+                )
+            ).scalar_one_or_none()
+        if artifact_id is None:
+            return None
+        try:
+            _, raw = await self._store.get(org_id, artifact_id)  # integrity-checked against its sha256
+            snap = RepoSnapshot(raw)
+        except _STORED_SNAPSHOT_ERRORS as exc:  # a cache: unusable means "download again"
+            log.warning("snapshot.stored_unusable", workflow_id=str(workflow_id), error=type(exc).__name__)
+            return None
+        log.info("snapshot.from_store", workflow_id=str(workflow_id), artifact_id=str(artifact_id))
+        return snap
+
+    async def _store_snapshot(self, org_id: UUID, workflow_id: UUID, raw: bytes) -> None:
+        if len(raw) > self._store.max_bytes:
+            log.info("snapshot.not_stored_too_large", workflow_id=str(workflow_id), size_bytes=len(raw))
+            return
+        try:
+            await self._store.put(
+                org_id,
+                raw,
+                kind="repo_snapshot",
+                content_type="application/gzip",
+                workflow_id=workflow_id,
+                classification="confidential",  # customer source code
+                retention_class="ephemeral",
+            )
+        except (ArtifactTooLargeError, ClientError, BotoCoreError, ValueError) as exc:  # optional: go on without it
+            log.warning("snapshot.store_failed", workflow_id=str(workflow_id), error=type(exc).__name__)
+
     async def snapshot_for(self, ctx: ToolContext) -> bytes:
         """Seed for a new sandbox (passed to sandbox_handlers)."""
-        return (await self._snapshot(await self.workflow_repo(ctx.org_id, ctx.workflow_id))).raw
+        return (await self._snap(ctx)).raw
 
     # ------------------------------------------------------------------ repo.* (read-only, Level 1)
     async def _snap(self, ctx: ToolContext) -> RepoSnapshot:
-        return await self._snapshot(await self.workflow_repo(ctx.org_id, ctx.workflow_id))
+        return await self._snapshot(await self.workflow_repo(ctx.org_id, ctx.workflow_id), ctx.org_id, ctx.workflow_id)
 
     async def list_tree(self, ctx: ToolContext, args: dict[str, Any]) -> dict[str, Any]:
         return list_tree(await self._snap(ctx), args)
@@ -306,7 +364,7 @@ class GitHubTools:
 
         wr = await self.workflow_repo(ctx.org_id, ctx.workflow_id)
         repo = self._app.repo(wr.repo)
-        snap = await self._snapshot(wr)
+        snap = await self._snapshot(wr, ctx.org_id, ctx.workflow_id)
         files = await self._apply_in_sandbox(ctx, artifact_ids, snap, patches, changes, repo, wr.base_sha)
 
         base_tree = await self._github(repo.commit_tree(wr.base_sha))

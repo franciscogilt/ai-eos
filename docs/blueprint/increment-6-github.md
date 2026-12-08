@@ -66,4 +66,6 @@ Pushes exactly the patch artifact that was reviewed:
 ## Not in this increment
 - **Several tasks on one branch:** done in Increment 7. Sandboxes stack approved patches, and the push applies them in order.
 - **`github.merge_pull_request` and `github.comment`** still have no handler; they fail with "no handler".
-- **Snapshots in S3.** The worker downloads them again after a restart.
+- **Snapshots in S3:** done later (migration 0008). The first download is stored as a `repo_snapshot`
+  artifact (confidential, ephemeral); a restarted worker reads it from there, and falls back to GitHub if
+  the stored copy is missing, damaged or larger than the artifact limit.

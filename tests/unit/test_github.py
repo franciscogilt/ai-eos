@@ -270,6 +270,13 @@ class StubTools(GitHubTools):
     async def _last_pushed_commit(self, org_id, workflow_id):
         return self.last_push
 
+    # Stored snapshots need PostgreSQL and S3: covered in tests/integration/test_github_workflow_repo.py.
+    async def _stored_snapshot(self, org_id, workflow_id):
+        return None
+
+    async def _store_snapshot(self, org_id, workflow_id, raw):
+        return None
+
 
 def ctx(tool: str = "repo.read_file", workflow_id: uuid.UUID | None = None) -> ToolContext:
     spec = ToolSpec.model_validate(
