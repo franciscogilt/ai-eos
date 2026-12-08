@@ -104,13 +104,22 @@ worker process. Workflows wait (Temporal keeps them) while the worker is off and
 With `"agents_location": "cloud"` the stack runs the agents worker on Fargate instead and creates the
 `ModelApiKeys` secret for API keys.
 
+## Cheaper staging (`nat: instance`, `endpoint_azs: 1`)
+Staging ships with both:
+- **`"nat": "instance"`**: a t4g.nano NAT instance on Amazon Linux 2023, instead of a managed NAT gateway.
+  It costs about 7 USD/month with its public IPv4 address, against about 37 for a NAT gateway. It accepts
+  traffic only from the VPC's own range, and installs security updates automatically. There is no failover:
+  if the instance stops, services lose their way out until it is replaced, so production refuses this option.
+- **`"endpoint_azs": 1`**: the two ECR interface endpoints that sandboxes pull images through live in one
+  zone instead of two, which halves their hourly cost. Sandboxes in the other zone reach them through the VPC.
+
 ## Pausing to save money
 ```
 uv run python infrastructure/aws/pause.py pause  --env staging --stop-db   # services to 0, DB stopped
 uv run python infrastructure/aws/pause.py resume --env staging             # DB started, services back
 uv run python infrastructure/aws/pause.py status --env staging
 ```
-While paused, you still pay for the NAT gateway, the load balancer, the two ECR interface endpoints,
+While paused, you still pay for the NAT (gateway or instance), the load balancer, the ECR interface endpoints,
 KMS, Secrets Manager and the DB storage. Without `--stop-db`, the DB instance also keeps running. AWS starts a
 stopped database again after 7 days, so a longer pause needs `pause --stop-db` again. Workflows in
 progress wait in Temporal and continue after `resume`. Resume before deploying: a deploy sets the

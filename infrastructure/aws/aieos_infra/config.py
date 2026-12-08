@@ -27,6 +27,12 @@ class EnvConfig:
     db_multi_az: bool = False
     db_allocated_storage_gb: int = 20
     nat_gateways: int = 1
+    # "gateway": AWS-managed NAT gateway (about 33 USD/month each). "instance": a t4g.nano NAT instance
+    # (about 3 USD/month; no automatic failover, so for staging), with automatic security updates.
+    nat: str = "gateway"
+    # Availability zones that hold the sandboxes' ECR interface endpoints (each zone costs per hour).
+    # Sandboxes in either zone reach them through the VPC; 1 is enough outside production.
+    endpoint_azs: int = 2
     api_desired_count: int = 1
     agents_desired_count: int = 1
     # Web dashboard sign-in: a public OIDC client with redirect URI https://<api-host>/ui/.
@@ -74,6 +80,12 @@ def load(name: str, context: dict[str, Any] | None) -> EnvConfig:
     ]
     if missing:
         raise ValueError(f"aieos:{name}: set these in cdk.json before synthesizing: {', '.join(missing)}")
+    if cfg.nat not in ("gateway", "instance"):
+        raise ValueError("nat must be gateway or instance")
+    if cfg.production and cfg.nat == "instance":
+        raise ValueError("production uses NAT gateways: a NAT instance has no automatic failover")
+    if cfg.endpoint_azs not in (1, 2):
+        raise ValueError("endpoint_azs must be 1 or 2")
     if cfg.identity not in ("external", "cognito"):
         raise ValueError("identity must be external or cognito")
     if cfg.production and not (cfg.certificate_arn or cfg.cloudfront):
