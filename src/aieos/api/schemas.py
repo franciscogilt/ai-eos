@@ -187,6 +187,19 @@ class ClarificationRequest(_In):
     answers: dict[str, str] = Field(min_length=1)
 
 
+class QuestionOut(BaseModel):
+    # Written by the Requirements agent: untrusted text, rendered as text by clients.
+    id: str
+    question: str
+    why_it_matters: str = ""
+    blocking: bool = True
+
+
+class QuestionsOut(BaseModel):
+    workflow_status: str
+    questions: list[QuestionOut]
+
+
 # ---------------------------------------------------------------------------- approvals
 class ApprovalOut(BaseModel):
     id: UUID
