@@ -44,7 +44,9 @@ function bar(used, total, { budget = true } = {}) {
   const pct = total > 0 ? Math.min(100, (Number(used) / Number(total)) * 100) : 0;
   const span = el("span");
   span.style.width = `${pct}%`;  // CSSOM, allowed by the style-src policy
-  return el("div", { class: `bar${budget && pct >= 100 ? " over" : ""}`, title: `${pct.toFixed(0)}%` }, span);
+  // 80% matches the threshold at which the platform records a budget warning.
+  const level = budget ? (pct >= 100 ? " over" : pct >= 80 ? " warn" : "") : "";
+  return el("div", { class: `bar${level}`, title: `${pct.toFixed(0)}%` }, span);
 }
 
 function table(headers, rows) {
@@ -197,10 +199,29 @@ async function refreshPendingCount() {
 }
 
 // ---------------------------------------------------------------- views
+function alertsPanel(alerts) {
+  const latest = new Map();
+  for (const a of alerts) if (!latest.has(a.workflow_id)) latest.set(a.workflow_id, a);  // newest first
+  if (!latest.size) return null;
+  return el(
+    "div",
+    { class: "panel alerts" },
+    el("h2", {}, "Alertas de presupuesto (últimos 7 días)"),
+    el("ul", {}, [...latest.values()].map((a) =>
+      el("li", {},
+        el("span", { class: `status ${a.kind === "exhausted" ? "failed" : "awaiting_input"}` }, a.kind === "exhausted" ? "agotado" : "80%"),
+        " ",
+        el("a", { href: `#/w/${a.workflow_id}` }, a.workflow_title),
+        el("span", { class: "muted small" }, ` · ${money(a.spent_usd)} de ${money(a.budget_usd)} · ${when(a.occurred_at)} · ${a.workflow_status}`),
+      ))),
+  );
+}
+
 async function workflowsView() {
-  const workflows = await api(orgPath("/workflows?limit=100"));
+  const [workflows, alerts] = await Promise.all([api(orgPath("/workflows?limit=100")), api(orgPath("/alerts?days=7"))]);
   render(
     el("h1", {}, "Flujos"),
+    alertsPanel(alerts),
     table(
       ["Título", "Estado", { label: "Gasto", num: true }, "Presupuesto", "Creado"],
       workflows.map((w) => [
@@ -279,6 +300,11 @@ async function workflowView(id) {
       el("div", { class: "stat" }, el("span", { class: "muted small" }, "Gasto"), el("b", {}, money(w.spent_usd)), bar(w.spent_usd, w.budget_usd)),
       el("div", { class: "stat" }, el("span", { class: "muted small" }, "Tokens"), el("b", {}, Number(w.spent_tokens).toLocaleString()), bar(w.spent_tokens, w.budget_tokens)),
       el("div", { class: "stat" }, el("span", { class: "muted small" }, "Creado"), el("b", { class: "small" }, when(w.created_at)))),
+    Number(w.spent_usd) >= 0.8 * Number(w.budget_usd)
+      ? el("p", { class: "panel alerts" }, Number(w.spent_usd) >= Number(w.budget_usd)
+          ? "Presupuesto agotado: los agentes no harán más llamadas a modelos en este flujo."
+          : "Este flujo ya usó el 80% de su presupuesto.")
+      : null,
     cancel ? el("div", { class: "row" }, cancel) : null,
     mine.length ? [el("h2", {}, "Esperando tu decisión"), mine.map((a) => decisionForm(a, () => workflowView(id)))] : null,
     el("h2", {}, "Pasos"),

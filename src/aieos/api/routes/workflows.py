@@ -13,6 +13,7 @@ from sqlalchemy.ext.asyncio import AsyncConnection
 from aieos.api.deps import CurrentPrincipal, OrgContext, authorize_org, get_db
 from aieos.api.rbac import ROLE_PERMISSIONS, Permission
 from aieos.api.schemas import (
+    BudgetAlertOut,
     CancelRequest,
     ClarificationRequest,
     CostRow,
@@ -274,6 +275,45 @@ async def workflow_timeline(
             gates=[GateOut(**r._mapping) for r in gates],
             runs=[RunOut(**r._mapping) for r in runs],
         )
+
+
+@router.get("/alerts")
+async def budget_alerts(
+    org_id: UUID,
+    request: Request,
+    principal: CurrentPrincipal,
+    days: Annotated[int, Query(ge=1, le=90)] = 7,
+) -> list[BudgetAlertOut]:
+    """Budget thresholds crossed recently (recorded by the model router in the audit log)."""
+    async with get_db(request).tenant(org_id) as conn:
+        await authorize_org(conn, principal, Permission.WORKFLOW_READ)
+        rows = (
+            await conn.execute(
+                text(
+                    """SELECT a.action, a.occurred_at, w.id AS workflow_id, w.title, w.status,
+                              w.spent_usd, w.budget_usd
+                       FROM audit_events a
+                       JOIN workflows w ON a.target_type = 'workflow' AND w.id::text = a.target_id
+                       WHERE a.action IN ('budget.warning', 'budget.exhausted')
+                         AND a.occurred_at > now() - make_interval(days => :days)
+                       ORDER BY a.occurred_at DESC
+                       LIMIT 100"""
+                ),
+                {"days": days},
+            )
+        ).all()
+    return [
+        BudgetAlertOut(
+            kind="exhausted" if r.action == "budget.exhausted" else "warning",
+            occurred_at=r.occurred_at,
+            workflow_id=r.workflow_id,
+            workflow_title=r.title,
+            workflow_status=r.status,
+            spent_usd=r.spent_usd,
+            budget_usd=r.budget_usd,
+        )
+        for r in rows
+    ]
 
 
 @router.get("/costs")
