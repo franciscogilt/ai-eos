@@ -53,6 +53,13 @@ class LiveTools(GitHubTools):
     async def workflow_repo(self, org_id, workflow_id):
         return self._wr
 
+    # No database here: the stored-snapshot path is covered in tests/integration/test_github_workflow_repo.py.
+    async def _stored_snapshot(self, org_id, workflow_id):
+        return None
+
+    async def _store_snapshot(self, org_id, workflow_id, raw):
+        return None
+
 
 def test_snapshot_patch_and_push_against_real_github(live):
     app, ref = live
