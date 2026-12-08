@@ -173,6 +173,16 @@ class CancelRequest(_In):
     reason: str = Field(default="cancelled by user", min_length=1, max_length=500)
 
 
+class BudgetAlertOut(BaseModel):
+    kind: Literal["warning", "exhausted"]
+    occurred_at: datetime
+    workflow_id: UUID
+    workflow_title: str
+    workflow_status: str
+    spent_usd: Decimal
+    budget_usd: Decimal
+
+
 class ClarificationRequest(_In):
     answers: dict[str, str] = Field(min_length=1)
 

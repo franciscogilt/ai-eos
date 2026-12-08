@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import contextlib
-from typing import Protocol
+from typing import Any, Protocol
 
 from temporalio.client import Client
 from temporalio.common import WorkflowIDConflictPolicy, WorkflowIDReusePolicy
@@ -73,7 +73,6 @@ class TemporalOrchestrator:
         )
 
     async def query_status(self, temporal_workflow_id: str) -> DeliveryStatus:
-        status: DeliveryStatus = await self._client.get_workflow_handle(temporal_workflow_id).query(
-            FeatureDeliveryWorkflow.status
-        )
-        return status
+        raw: Any = await self._client.get_workflow_handle(temporal_workflow_id).query(FeatureDeliveryWorkflow.status)
+        # A client without the pydantic data converter returns a plain dict; validate either way.
+        return raw if isinstance(raw, DeliveryStatus) else DeliveryStatus.model_validate(raw)

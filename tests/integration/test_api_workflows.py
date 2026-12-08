@@ -40,7 +40,6 @@ class FakeOrchestrator:
     async def request_cancel(self, tid: str, reason: str) -> None:
         self.calls.append(("cancel", tid, reason))
 
-
     async def query_status(self, tid: str) -> Any:
         from aieos.orchestration.models import DeliveryStatus
 
