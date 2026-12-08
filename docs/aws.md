@@ -29,7 +29,7 @@ endpoints. Sandbox tasks cost only while they run. Check current AWS prices for 
 
 ## First deploy (by hand, with admin credentials)
 1. Fill `infrastructure/aws/cdk.json` → `aieos:staging`:
-   - your OIDC issuer, audience and JWKS URL;
+   - with `"identity": "external"` only: your OIDC issuer, audience and JWKS URL (staging uses Cognito);
    - your Temporal Cloud address and namespace;
    - optionally `certificate_arn` and `github_app_id`;
    - optionally `oidc_ui_client_id` for the web dashboard: a **public** client at your identity provider with
@@ -56,6 +56,31 @@ Actions → **deploy** → choose the environment. On the first run, tick `boots
 1. builds and pushes the two images (platform and sandbox), tagged with the commit SHA;
 2. runs `cdk deploy` with that tag;
 3. runs the admin task: `bootstrap-db` (first time only), `alembic upgrade head`, then `publish-agents`.
+
+## HTTPS and sign-in without a domain (`cloudfront`, `identity: cognito`)
+Staging ships with both:
+- **`"cloudfront": true`**: CloudFront serves the API and the dashboard over HTTPS at
+  `https://<id>.cloudfront.net` (its default certificate; nothing to buy). The load balancer is
+  **internal**. CloudFront reaches it through a VPC origin over AWS's network, and its security group
+  admits only CloudFront's origin-facing range. Nothing is cached, and the `Authorization` header is
+  forwarded. The `ApiUrl` output is the address.
+- **`"identity": "cognito"`**: the stack creates an Amazon Cognito user pool (no self sign-up, minimum
+  password length 12, optional TOTP MFA) and the dashboard's public app client (authorization code + PKCE, no
+  secret, callback `<ApiUrl>/ui/`). The API accepts only Cognito **access** tokens for that client:
+  ID tokens and tokens for other clients are refused. The Cognito free tier covers 10,000 monthly
+  active users.
+
+Creating a user and giving them access (the pool id is the `UserPoolId` output):
+
+```
+aws cognito-idp admin-create-user --user-pool-id <UserPoolId> --username ana@example.com \
+  --user-attributes Name=email,Value=ana@example.com Name=email_verified,Value=true
+aws cognito-idp admin-get-user --user-pool-id <UserPoolId> --username ana@example.com \
+  --query 'UserAttributes[?Name==`sub`].Value' --output text      # the user's sub
+```
+
+Then add that `sub` as a member of an organization with `aieos-admin add-member`, from the admin task or
+through the DB tunnel. Cognito emails a temporary password, which is changed at first sign-in.
 
 ## Agents on your machine (`agents_location: local`)
 Staging ships with `"agents_location": "local"`. The agents worker does not run in AWS and no model API keys

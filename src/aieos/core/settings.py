@@ -41,6 +41,8 @@ class Settings(BaseSettings):
     # OIDC token verification. Exactly one key source: a JWKS URL, or (local/test only) a JWKS file.
     oidc_issuer: str = Field(min_length=1)
     oidc_audience: str = Field(min_length=1)
+    # "aud" (standard). "client_id" for Amazon Cognito access tokens, which have no aud claim.
+    oidc_audience_claim: Literal["aud", "client_id"] = "aud"
     oidc_jwks_url: AnyHttpUrl | None = None
     oidc_jwks_path: Path | None = None
     oidc_algorithms: tuple[str, ...] = ("RS256", "ES256")

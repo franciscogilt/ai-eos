@@ -380,3 +380,92 @@ def test_local_agents_leave_no_agents_service_or_model_keys_in_aws():
 def test_agents_location_is_validated():
     with pytest.raises(ValueError, match="agents_location"):
         load("staging", {**CONTEXT, "agents_location": "mars"})
+
+
+# ------------------------------------------------------------------ HTTPS without a domain + Cognito
+EDGE = {k: v for k, v in CONTEXT.items() if not k.startswith("oidc_")} | {"identity": "cognito", "cloudfront": True}
+
+
+@pytest.fixture(scope="module")
+def edge() -> Template:
+    cfg = load("staging", EDGE)
+    app = cdk.App()
+    stack = AieosStack(
+        app,
+        "t-edge",
+        cfg=cfg,
+        image_tag="abc123",
+        first_deploy=False,
+        env=cdk.Environment(account="111111111111", region="us-east-1"),
+    )
+    return Template.from_stack(stack)
+
+
+def test_alb_is_internal_and_reachable_only_from_cloudfront(edge):
+    (alb,) = resources(edge, "AWS::ElasticLoadBalancingV2::LoadBalancer").values()
+    assert alb["Properties"]["Scheme"] == "internal"
+    lb_sgs = json.dumps(alb["Properties"]["SecurityGroups"])
+    rules = []
+    for logical, sg in resources(edge, "AWS::EC2::SecurityGroup").items():
+        if logical in lb_sgs:
+            rules += sg["Properties"].get("SecurityGroupIngress", [])
+    rules += [
+        r["Properties"]
+        for r in resources(edge, "AWS::EC2::SecurityGroupIngress").values()
+        if json.dumps(r["Properties"]["GroupId"]).split('"')[3] in lb_sgs
+    ]
+    assert rules, "the ALB needs an ingress rule"
+    for rule in rules:
+        assert "CidrIp" not in rule and "CidrIpv6" not in rule  # never 0.0.0.0/0
+        assert "SourcePrefixListId" in rule and rule["FromPort"] == 80
+    assert "com.amazonaws.global.cloudfront.origin-facing" in json.dumps(resources(edge, "Custom::AWS"))
+
+
+def test_cloudfront_forwards_auth_without_caching(edge):
+    (dist,) = resources(edge, "AWS::CloudFront::Distribution").values()
+    behavior = dist["Properties"]["DistributionConfig"]["DefaultCacheBehavior"]
+    assert behavior["ViewerProtocolPolicy"] == "redirect-to-https"
+    assert behavior["CachePolicyId"] == "4135ea2d-6df8-44a3-9df3-4b5a84be39ad"  # Managed-CachingDisabled
+    assert behavior["OriginRequestPolicyId"] == "b689b0a8-53d0-40ab-baf2-68738e2966ac"  # AllViewerExceptHostHeader
+    origin = dist["Properties"]["DistributionConfig"]["Origins"][0]
+    assert "VpcOriginConfig" in origin
+    assert resources(edge, "AWS::CloudFront::VpcOrigin")
+
+
+def test_cognito_pool_and_public_pkce_client(edge):
+    (pool,) = resources(edge, "AWS::Cognito::UserPool").values()
+    props = pool["Properties"]
+    assert props["AdminCreateUserConfig"]["AllowAdminCreateUserOnly"] is True
+    assert props["Policies"]["PasswordPolicy"]["MinimumLength"] >= 12
+    (client,) = resources(edge, "AWS::Cognito::UserPoolClient").values()
+    c = client["Properties"]
+    assert c.get("GenerateSecret") is False
+    assert c["AllowedOAuthFlows"] == ["code"] and c["AllowedOAuthFlowsUserPoolClient"] is True
+    assert c["PreventUserExistenceErrors"] == "ENABLED"
+    callback = json.dumps(c["CallbackURLs"])
+    assert "https://" in callback and "/ui/" in callback and "Edge" in callback  # the CloudFront address
+
+    web = env_of(task_def(edge, "web"), "web")
+    assert web["OIDC_AUDIENCE_CLAIM"] == "client_id"
+    assert "cognito-idp" in json.dumps(web["OIDC_ISSUER"]) and "OIDC_UI_CLIENT_ID" in web
+    gateway = env_of(task_def(edge, "gateway"), "gateway")
+    assert "OIDC_AUDIENCE" in gateway and "OIDC_UI_CLIENT_ID" not in gateway
+    assert "Edge" in json.dumps(edge.find_outputs("ApiUrlOutput"))
+
+
+@pytest.mark.parametrize(
+    "over,msg",
+    [
+        ({"identity": "cognito", "cloudfront": False}, "needs cloudfront"),
+        ({"cloudfront": True, "certificate_arn": "arn:x"}, "either cloudfront or certificate_arn"),
+        ({"identity": "okta"}, "identity must be"),
+    ],
+)
+def test_edge_and_identity_validation(over, msg):
+    with pytest.raises(ValueError, match=msg):
+        load("staging", {**CONTEXT, **over})
+
+
+def test_external_identity_still_needs_oidc_settings():
+    with pytest.raises(ValueError, match="oidc_issuer"):
+        load("staging", {k: v for k, v in CONTEXT.items() if k != "oidc_issuer"})

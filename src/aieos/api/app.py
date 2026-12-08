@@ -55,6 +55,7 @@ def build_verifier(settings: Settings) -> TokenVerifier:
         audience=settings.oidc_audience,
         algorithms=settings.oidc_algorithms,
         resolve_key=resolver,
+        audience_claim=settings.oidc_audience_claim,
     )
 
 
