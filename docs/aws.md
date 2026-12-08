@@ -117,6 +117,20 @@ progress wait in Temporal and continue after `resume`. Resume before deploying: 
 services back to their configured counts, and they fail if the database is stopped. Production is refused
 unless you pass `--allow-production`.
 
+## Email notifications (optional, `notifications_from`)
+With `"notifications_from": "aieos@your-domain"` the gateway emails:
+- **owners and approvers**, when an approval is waiting;
+- **owners and admins**, when a workflow uses 80% or all of its budget.
+
+Messages are plain text with a link to the workflow. They contain only platform facts (workflow title, tool,
+amounts), never text an agent wrote. Each event is sent once, retried with backoff on errors, and recorded
+as failed after 5 attempts.
+
+The stack creates the SES identity, and AWS emails that address a verification link to click. New SES
+accounts start in the **sandbox**: they can send only to verified addresses (verify each recipient in the
+SES console), at most 200 a day. Request production access in the SES console to send to anyone. Locally,
+`NOTIFY_BACKEND=log` writes the messages to the gateway's log instead.
+
 ## Traces (optional)
 With `"tracing": true`, the API, agents and gateway tasks each get an ADOT collector sidecar
 (`aws-otel-collector`, pinned version). It listens only on the task's loopback (`127.0.0.1:4318`) and

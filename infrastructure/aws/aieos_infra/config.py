@@ -40,6 +40,9 @@ class EnvConfig:
     # HTTPS without a domain: CloudFront (default *.cloudfront.net certificate) in front of an internal
     # ALB reached through a CloudFront VPC origin; the ALB has no public address.
     cloudfront: bool = False
+    # Email notifications (pending approvals, budget alerts) through Amazon SES from this address.
+    # The stack creates the SES identity; AWS emails the address a verification link.
+    notifications_from: str | None = None
     # Traces to AWS X-Ray through an ADOT collector sidecar in the API, agents and gateway tasks.
     tracing: bool = False
     create_github_oidc_provider: bool = True
@@ -74,6 +77,8 @@ def load(name: str, context: dict[str, Any] | None) -> EnvConfig:
     ]
     if missing:
         raise ValueError(f"aieos:{name}: set these in cdk.json before synthesizing: {', '.join(missing)}")
+    if cfg.notifications_from is not None and not re.fullmatch(r"[^@\s]+@[^@\s]+\.[^@\s]+", cfg.notifications_from):
+        raise ValueError("notifications_from must be an email address")
     if cfg.identity not in ("external", "cognito"):
         raise ValueError("identity must be external or cognito")
     if cfg.production and not (cfg.certificate_arn or cfg.cloudfront):

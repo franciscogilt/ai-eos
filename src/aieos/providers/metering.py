@@ -182,4 +182,12 @@ class PostgresUsageRecorder:
                             "budget_tokens": int(budget_tok),
                         },
                     )
+                    await repo.enqueue_notification(
+                        conn,
+                        org_id=ctx.org_id,
+                        kind=action.replace(".", "_"),
+                        workflow_id=ctx.workflow_id,
+                        dedupe_key=str(ctx.workflow_id),
+                        payload={"spent_usd": str(after_usd), "budget_usd": str(budget_usd)},
+                    )
                     log.warning(action, workflow_id=str(ctx.workflow_id), spent_usd=str(after_usd))

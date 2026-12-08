@@ -45,6 +45,7 @@ from aws_cdk import aws_logs as logs
 from aws_cdk import aws_rds as rds
 from aws_cdk import aws_s3 as s3
 from aws_cdk import aws_secretsmanager as secretsmanager
+from aws_cdk import aws_ses as ses
 from constructs import Construct
 
 from aieos_infra.config import EnvConfig
@@ -506,6 +507,23 @@ class AieosStack(Stack):
             readonly_root_filesystem=True,
         )
         self._collector(gateway_td, cfg, "gateway")
+        if cfg.notifications_from:
+            sender = ses.EmailIdentity(self, "NotifySender", identity=ses.Identity.email(cfg.notifications_from))
+            gateway_container = gateway_td.default_container
+            assert gateway_container is not None
+            for key, value in {
+                "NOTIFY_BACKEND": "ses",
+                "NOTIFY_FROM": cfg.notifications_from,
+                "PUBLIC_URL": public_url,
+            }.items():
+                gateway_container.add_environment(key, value)
+            # Only this sender identity; SES checks the From identity on SendEmail.
+            gateway_td.add_to_task_role_policy(
+                iam.PolicyStatement(
+                    actions=["ses:SendEmail"],
+                    resources=[f"arn:aws:ses:{self.region}:{self.account}:identity/{sender.email_identity_name}"],
+                )
+            )
         gateway_role = gateway_td.task_role
         self.github_key.grant_read(gateway_role)
         self.sandbox_token.grant_read(gateway_role)

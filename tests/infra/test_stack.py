@@ -477,3 +477,28 @@ def test_pause_script_finds_what_it_needs_in_the_outputs(staging):
         assert f"{key}Output" in outputs
     local = synth(agents_location="local").find_outputs("*")
     assert "AgentsServiceNameOutput" not in local and "ApiServiceNameOutput" in local
+
+
+# ------------------------------------------------------------------ email notifications
+def test_notifications_off_by_default(staging):
+    assert not resources(staging, "AWS::SES::EmailIdentity")
+    assert "NOTIFY_BACKEND" not in env_of(task_def(staging, "gateway"), "gateway")
+    assert "ses:" not in json.dumps(resources(staging, "AWS::IAM::Policy"))
+
+
+def test_notifications_give_only_the_gateway_one_sender_identity():
+    t = synth(notifications_from="aieos@example.com")
+    (identity,) = resources(t, "AWS::SES::EmailIdentity").values()
+    assert identity["Properties"]["EmailIdentity"] == "aieos@example.com"
+    gw = env_of(task_def(t, "gateway"), "gateway")
+    assert gw["NOTIFY_BACKEND"] == "ses" and gw["NOTIFY_FROM"] == "aieos@example.com" and "PUBLIC_URL" in gw
+    policy = policy_text_for_role(t, "GatewayTaskTaskRole")
+    assert (
+        "ses:SendEmail" in policy
+        and "identity/" in policy
+        and '"Resource": "*"' not in policy.split("ses:SendEmail")[1][:200]
+    )
+    for role in ("AgentsTaskTaskRole", "ApiTaskDefTaskRole"):
+        assert "ses:" not in policy_text_for_role(t, role)
+    with pytest.raises(ValueError, match="notifications_from"):
+        load("staging", {**CONTEXT, "notifications_from": "not an address"})
