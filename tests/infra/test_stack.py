@@ -477,3 +477,52 @@ def test_pause_script_finds_what_it_needs_in_the_outputs(staging):
         assert f"{key}Output" in outputs
     local = synth(agents_location="local").find_outputs("*")
     assert "AgentsServiceNameOutput" not in local and "ApiServiceNameOutput" in local
+
+
+# ------------------------------------------------------------------ cheaper staging
+def test_nat_instance_is_outbound_only_and_patched():
+    t = synth(nat="instance", endpoint_azs=1)
+    assert not resources(t, "AWS::EC2::NatGateway")
+    (inst,) = resources(t, "AWS::EC2::Instance").values()
+    assert inst["Properties"]["InstanceType"] == "t4g.nano"
+    assert inst["Properties"]["SourceDestCheck"] is False
+    assert "dnf-automatic" in json.dumps(inst["Properties"]["UserData"])
+    nat_sgs = json.dumps(inst["Properties"]["SecurityGroupIds"])
+    ingress = []
+    for logical, sg in resources(t, "AWS::EC2::SecurityGroup").items():
+        if logical in nat_sgs:
+            ingress += sg["Properties"].get("SecurityGroupIngress", [])
+    # It must accept the VPC's own traffic (or nothing gets out), and nothing from the internet.
+    (vpc_id,) = resources(t, "AWS::EC2::VPC")
+    assert ingress and all(r.get("CidrIp") != "0.0.0.0/0" for r in ingress)
+    assert all(r.get("CidrIp") == {"Fn::GetAtt": [vpc_id, "CidrBlock"]} for r in ingress)
+    # Private subnets route out through the instance.
+    routes = [r["Properties"] for r in resources(t, "AWS::EC2::Route").values() if "InstanceId" in r["Properties"]]
+    assert routes
+
+
+def test_one_az_of_ecr_endpoints_when_asked(staging):
+    def subnet_count(template):
+        eps = [
+            e["Properties"]
+            for e in resources(template, "AWS::EC2::VPCEndpoint").values()
+            if e["Properties"].get("VpcEndpointType") == "Interface"
+        ]
+        return sorted(len(e["SubnetIds"]) for e in eps)
+
+    assert subnet_count(staging) == [2, 2]
+    assert subnet_count(synth(endpoint_azs=1)) == [1, 1]
+
+
+@pytest.mark.parametrize(
+    "over,msg",
+    [
+        ({"nat": "cheap"}, "nat must be"),
+        ({"endpoint_azs": 3}, "endpoint_azs"),
+        ({"name": "production", "nat": "instance", "certificate_arn": "arn:x"}, "production uses NAT gateways"),
+    ],
+)
+def test_cost_options_are_validated(over, msg):
+    name = over.pop("name", "staging")
+    with pytest.raises(ValueError, match=msg):
+        load(name, {**CONTEXT, **over})

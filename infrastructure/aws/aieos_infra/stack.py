@@ -95,11 +95,13 @@ class AieosStack(Stack):
         retain = RemovalPolicy.RETAIN if cfg.production else RemovalPolicy.SNAPSHOT
 
         # ------------------------------------------------------------------ network
+        nat_provider = _nat_instance() if cfg.nat == "instance" else None
         self.vpc = ec2.Vpc(
             self,
             "Vpc",
             max_azs=2,
             nat_gateways=cfg.nat_gateways,
+            nat_gateway_provider=nat_provider,
             subnet_configuration=[
                 ec2.SubnetConfiguration(name="public", subnet_type=ec2.SubnetType.PUBLIC, cidr_mask=24),
                 ec2.SubnetConfiguration(name="private", subnet_type=ec2.SubnetType.PRIVATE_WITH_EGRESS, cidr_mask=22),
@@ -108,6 +110,12 @@ class AieosStack(Stack):
                 ec2.SubnetConfiguration(name="sandbox", subnet_type=ec2.SubnetType.PRIVATE_ISOLATED, cidr_mask=22),
             ],
         )
+        if isinstance(nat_provider, ec2.NatInstanceProviderV2):
+            # OUTBOUND_ONLY opens no inbound rule: without this the instance drops the private subnets'
+            # traffic. Only the VPC's own range may use it; nothing from the internet.
+            nat_provider.connections.allow_from(
+                ec2.Peer.ipv4(self.vpc.vpc_cidr_block), ec2.Port.all_traffic(), "NAT for this VPC"
+            )
         sandbox_subnets = ec2.SubnetSelection(subnet_group_name="sandbox")
         self.vpc.add_gateway_endpoint(
             "S3Endpoint",
@@ -440,7 +448,13 @@ class AieosStack(Stack):
             ("EcrDkrEndpoint", ec2.InterfaceVpcEndpointAwsService.ECR_DOCKER),
         ):
             self.vpc.add_interface_endpoint(
-                name, service=service, subnets=sandbox_subnets, security_groups=[endpoint_sg], private_dns_enabled=True
+                name,
+                service=service,
+                subnets=ec2.SubnetSelection(
+                    subnet_group_name="sandbox", availability_zones=self.vpc.availability_zones[: cfg.endpoint_azs]
+                ),
+                security_groups=[endpoint_sg],
+                private_dns_enabled=True,
             )
         self.sandbox_sg.add_egress_rule(endpoint_sg, ec2.Port.tcp(443), "ECR endpoints")
         # S3 (image layers) through the restricted gateway endpoint above.
@@ -745,6 +759,25 @@ def _ui_env(cfg: EnvConfig) -> dict[str, str]:
 
 
 CLOUDFRONT_ORIGIN_FACING = "com.amazonaws.global.cloudfront.origin-facing"
+
+
+def _nat_instance() -> ec2.NatProvider:
+    """A t4g.nano NAT instance on Amazon Linux 2023: outbound only (inbound from the VPC alone), with
+    automatic security updates, since NAT instances are not patched by AWS."""
+    user_data = ec2.UserData.for_linux()
+    user_data.add_commands(
+        *ec2.NatInstanceProviderV2.DEFAULT_USER_DATA_COMMANDS,
+        "dnf install -y dnf-automatic",
+        "sed -i 's/^upgrade_type = .*/upgrade_type = security/; s/^apply_updates = .*/apply_updates = yes/' "
+        "/etc/dnf/automatic.conf",
+        "systemctl enable --now dnf-automatic.timer",
+    )
+    return ec2.NatProvider.instance_v2(
+        instance_type=ec2.InstanceType("t4g.nano"),
+        machine_image=ec2.MachineImage.latest_amazon_linux2023(cpu_type=ec2.AmazonLinuxCpuType.ARM_64),
+        default_allowed_traffic=ec2.NatTrafficDirection.OUTBOUND_ONLY,
+        user_data=user_data,
+    )
 
 
 def _managed_prefix_list(stack: Stack, construct_id: str, name: str) -> str:
