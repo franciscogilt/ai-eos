@@ -42,7 +42,13 @@ async def get_or_create_user(conn: AsyncConnection, *, sub: str, email: str, dis
                 """
                 WITH ins AS (
                     INSERT INTO users (id, idp_subject, email, display_name)
-                    VALUES (:id, :sub, :email, :display_name)
+                    -- An address already held by another identity is not taken over (and does not fail
+                    -- the sign-in): this user gets the placeholder until an admin sets it.
+                    VALUES (:id, :sub,
+                            CASE WHEN EXISTS (SELECT 1 FROM users o WHERE lower(o.email) = lower(:email)
+                                              AND o.idp_subject <> :sub)
+                                 THEN :sub || '@users.invalid' ELSE :email END,
+                            :display_name)
                     ON CONFLICT (idp_subject) DO NOTHING
                     RETURNING id, idp_subject, email, status
                 )

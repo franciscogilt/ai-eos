@@ -551,3 +551,25 @@ def test_notifications_give_only_the_gateway_one_sender_identity():
         assert "ses:" not in policy_text_for_role(t, role)
     with pytest.raises(ValueError, match="notifications_from"):
         load("staging", {**CONTEXT, "notifications_from": "not an address"})
+
+
+def test_only_the_api_may_create_users_in_the_pool(edge):
+    web = env_of(task_def(edge, "web"), "web")
+    assert "COGNITO_USER_POOL_ID" in web
+    (pool_id,) = resources(edge, "AWS::Cognito::UserPool")
+    statements = [
+        st
+        for res in resources(edge, "AWS::IAM::Policy").values()
+        if "ApiTaskDef" in json.dumps(res["Properties"].get("Roles", []))
+        for st in res["Properties"]["PolicyDocument"]["Statement"]
+        if "cognito-idp" in json.dumps(st["Action"])
+    ]
+    assert statements == [
+        {
+            "Action": ["cognito-idp:AdminCreateUser", "cognito-idp:AdminGetUser"],
+            "Effect": "Allow",
+            "Resource": {"Fn::GetAtt": [pool_id, "Arn"]},  # this pool only, these two actions only
+        }
+    ]
+    for role in ("GatewayTaskTaskRole",):
+        assert "cognito-idp" not in policy_text_for_role(edge, role)

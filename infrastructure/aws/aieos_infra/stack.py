@@ -400,8 +400,16 @@ class AieosStack(Stack):
                 "OIDC_UI_CLIENT_ID": oidc_audience,
                 "OIDC_UI_SCOPES": "openid email profile",
                 "OIDC_UI_EXTRA_ORIGINS": self.user_pool_domain.base_url(),  # the token endpoint's origin
+                "COGNITO_USER_POOL_ID": self.user_pool.user_pool_id,  # members invited from the dashboard
             }.items():
                 container.add_environment(key, value)
+            # Inviting a member creates (or finds) their Cognito user: these two actions, on this pool only.
+            api.task_definition.add_to_task_role_policy(
+                iam.PolicyStatement(
+                    actions=["cognito-idp:AdminCreateUser", "cognito-idp:AdminGetUser"],
+                    resources=[self.user_pool.user_pool_arn],
+                )
+            )
 
         # ------------------------------------------------------------------ agents worker (no inbound)
         self.agents: ecs.FargateService | None = None
