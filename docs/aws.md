@@ -79,8 +79,11 @@ aws cognito-idp admin-get-user --user-pool-id <UserPoolId> --username ana@exampl
   --query 'UserAttributes[?Name==`sub`].Value' --output text      # the user's sub
 ```
 
-Then add that `sub` as a member of an organization with `aieos-admin add-member`, from the admin task or
-through the DB tunnel. Cognito emails a temporary password, which is changed at first sign-in.
+Then create the organization with that `sub` as its owner (`aieos-admin create-org`, from the admin task).
+After that, owners and admins add people from the dashboard (**Miembros**): the API creates their Cognito
+user (Cognito emails a temporary password) and the membership in one step. With another identity
+provider, the dashboard stores an invitation instead. It becomes a membership when someone signs in whose
+token carries that email as **verified** (`email_verified: true`).
 
 ## Agents on your machine (`agents_location: local`)
 Staging ships with `"agents_location": "local"`. The agents worker does not run in AWS and no model API keys

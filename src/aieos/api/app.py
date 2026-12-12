@@ -16,7 +16,7 @@ from opentelemetry import trace
 from aieos import __version__
 from aieos.api import ui_routes
 from aieos.api.auth import TokenVerifier, jwks_file_resolver, jwks_url_resolver
-from aieos.api.routes import approvals, health, me, orgs, projects, repositories, workflows
+from aieos.api.routes import approvals, health, me, members, orgs, projects, repositories, workflows
 from aieos.core.errors import (
     AuthenticationError,
     ConflictError,
@@ -183,6 +183,7 @@ def create_app(
         repositories.router,
         workflows.router,
         approvals.router,
+        members.router,
         ui_routes.router,
     ):
         app.include_router(router)

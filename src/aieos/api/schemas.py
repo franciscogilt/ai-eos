@@ -285,3 +285,39 @@ class CostsOut(BaseModel):
     by_day: list[CostRow]
     by_agent: list[CostRow]
     by_model: list[CostRow]
+
+
+# ---------------------------------------------------------------------------- members
+Role = Literal["owner", "admin", "approver", "member", "viewer"]
+
+
+class MemberOut(BaseModel):
+    user_id: UUID
+    email: str | None  # None when the identity provider gave no email
+    role: Role
+    since: datetime
+
+
+class InvitationOut(BaseModel):
+    id: UUID
+    email: str
+    role: Role
+    expires_at: datetime
+
+
+class MembersOut(BaseModel):
+    members: list[MemberOut]
+    invitations: list[InvitationOut]
+
+
+class MemberInvite(_In):
+    email: str = Field(min_length=3, max_length=320, pattern=r"^[^@\s]+@[^@\s]+\.[^@\s]+$")
+    role: Role
+
+
+class MemberUpdate(_In):
+    role: Role
+
+
+class InviteResult(BaseModel):
+    status: Literal["added", "invited"]

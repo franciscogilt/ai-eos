@@ -23,6 +23,7 @@ class Permission(StrEnum):
     WORKFLOW_CONTROL = "workflow.control"  # cancel / answer clarifications of any workflow
     APPROVAL_READ = "approval.read"
     APPROVAL_DECIDE = "approval.decide"
+    MEMBER_MANAGE = "member.manage"  # invite, change roles, remove (owners alone manage owners)
 
 
 _READ = frozenset(
@@ -40,6 +41,7 @@ _MANAGE = _READ | {
     Permission.REPOSITORY_WRITE,
     Permission.WORKFLOW_CREATE,
     Permission.WORKFLOW_CONTROL,
+    Permission.MEMBER_MANAGE,
 }
 
 ROLE_PERMISSIONS: dict[str, frozenset[Permission]] = {

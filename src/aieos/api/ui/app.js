@@ -6,6 +6,7 @@ const ORG_KEY = "aieos.org";
 const PKCE_KEY = "aieos.pkce";
 const main = document.getElementById("main");
 let config = null;
+let myRole = null;  // the signed-in user's role in the selected organization (only shapes the UI; the API decides)
 
 // ---------------------------------------------------------------- helpers
 function el(tag, attrs = {}, ...children) {
@@ -179,6 +180,7 @@ async function setupChrome() {
     return false;
   }
   if (!orgs.some((o) => o.id === org())) sessionStorage.setItem(ORG_KEY, orgs[0].id);
+  myRole = orgs.find((o) => o.id === org()).role;
   const select = document.getElementById("org");
   select.replaceChildren(...orgs.map((o) => el("option", { value: o.id, selected: o.id === org() }, `${o.name} (${o.role})`)));
   select.onchange = () => { sessionStorage.setItem(ORG_KEY, select.value); route(); };
@@ -557,6 +559,91 @@ async function projectView(id) {
   );
 }
 
+const ROLES = [
+  ["owner", "Dueño"],
+  ["admin", "Administrador"],
+  ["approver", "Aprobador"],
+  ["member", "Miembro"],
+  ["viewer", "Lector"],
+];
+const roleName = (r) => (ROLES.find(([k]) => k === r) || [r, r])[1];
+
+function roleSelect(value, { allowOwner, onchange } = {}) {
+  const options = ROLES.filter(([k]) => allowOwner || k !== "owner" || value === "owner");
+  return el("select", { onchange, "aria-label": "Rol" }, options.map(([k, label]) => el("option", { value: k, selected: k === value }, label)));
+}
+
+async function membersView() {
+  const data = await api(orgPath("/members"));
+  const manage = myRole === "owner" || myRole === "admin";
+  const isOwner = myRole === "owner";
+  const message = el("p", { class: "error" });
+  const act = (fn) => async (event) => {
+    event.target.disabled = true;
+    try { await fn(event); await membersView(); }
+    catch (e) { message.textContent = e.message; event.target.disabled = false; }
+  };
+  const rows = data.members.map((m) => {
+    const editable = manage && (isOwner || m.role !== "owner");
+    const role = editable
+      ? roleSelect(m.role, { allowOwner: isOwner, onchange: act((e) => api(orgPath(`/members/${m.user_id}`), { method: "PATCH", body: { role: e.target.value } })) })
+      : roleName(m.role);
+    const remove = editable
+      ? el("button", { class: "danger", onclick: act(async () => {
+          if (!window.confirm(`¿Quitar a ${m.email || "este miembro"} de la organización?`)) return;
+          await api(orgPath(`/members/${m.user_id}`), { method: "DELETE" });
+        }) }, "Quitar")
+      : "";
+    return [m.email || el("span", { class: "muted" }, "(sin correo)"), role, when(m.since), remove];
+  });
+  const invitations = data.invitations.map((i) => [
+    i.email, roleName(i.role), when(i.expires_at),
+    manage ? el("button", { onclick: act(() => api(orgPath(`/invitations/${i.id}`), { method: "DELETE" })) }, "Revocar") : "",
+  ]);
+  render(
+    el("h1", {}, "Miembros"),
+    message,
+    table(["Correo", "Rol", "Desde", ""], rows),
+    data.invitations.length ? [el("h2", {}, "Invitaciones pendientes"), table(["Correo", "Rol", "Vence", ""], invitations)] : null,
+    manage ? inviteForm(isOwner) : el("p", { class: "muted small" }, "Solo los administradores y dueños pueden invitar o cambiar roles."),
+  );
+}
+
+function inviteForm(isOwner) {
+  const email = el("input", { type: "email", required: true, maxlength: 320, placeholder: "persona@empresa.com" });
+  const role = roleSelect("member", { allowOwner: isOwner });
+  const message = el("p", { class: "error" });
+  const submit = el("button", { class: "primary", type: "submit" }, "Invitar");
+  return el(
+    "form",
+    {
+      class: "stack panel",
+      onsubmit: async (event) => {
+        event.preventDefault();
+        submit.disabled = true;
+        message.textContent = "";
+        try {
+          const r = await api(orgPath("/members"), { method: "POST", body: { email: email.value.trim(), role: role.value } });
+          await membersView();
+          const note = r.status === "added"
+            ? "Añadido. Recibirá un correo con una contraseña temporal para entrar."
+            : "Invitación creada. Se activará cuando esa persona inicie sesión con ese correo.";
+          main.prepend(el("p", { class: "panel" }, note));
+        } catch (e) {
+          message.textContent = e.message;
+          submit.disabled = false;
+        }
+      },
+    },
+    el("h2", {}, "Invitar a alguien"),
+    el("label", {}, "Correo", email),
+    el("label", {}, "Rol", role, el("span", { class: "muted small" },
+      "Aprobador: aprueba pasos sensibles. Miembro: crea flujos. Lector: solo mira. Administrador: gestiona proyectos y personas.")),
+    el("div", { class: "row" }, submit),
+    message,
+  );
+}
+
 // ---------------------------------------------------------------- router
 async function route() {
   try {
@@ -571,6 +658,7 @@ async function route() {
     if (hash === "#/costs") return await costsView();
     if (hash === "#/new") return await newWorkflowView();
     if (hash === "#/projects") return await projectsView();
+    if (hash === "#/members") return await membersView();
     const project = hash.match(/^#\/p\/([0-9a-f-]{36})$/);
     if (project) return await projectView(project[1]);
     return await workflowsView();

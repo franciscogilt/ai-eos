@@ -7,7 +7,14 @@ from aieos.core.errors import ForbiddenError
 
 P = Permission
 READ = {P.ORG_READ, P.PROJECT_READ, P.REPOSITORY_READ, P.WORKFLOW_READ, P.APPROVAL_READ}
-MANAGE = {P.PROJECT_WRITE, P.PROJECT_DELETE, P.REPOSITORY_WRITE, P.WORKFLOW_CREATE, P.WORKFLOW_CONTROL}
+MANAGE = {
+    P.PROJECT_WRITE,
+    P.PROJECT_DELETE,
+    P.REPOSITORY_WRITE,
+    P.WORKFLOW_CREATE,
+    P.WORKFLOW_CONTROL,
+    P.MEMBER_MANAGE,  # admins and owners; owner-only rules for the owner role live in the members API
+}
 EXPECTED = {
     "viewer": READ,
     "member": READ | {P.WORKFLOW_CREATE},
@@ -35,3 +42,7 @@ def test_admins_cannot_approve_by_default():
 def test_unknown_role_has_nothing():
     with pytest.raises(ForbiddenError):
         require("superuser", P.ORG_READ)
+
+
+def test_only_admins_and_owners_manage_members():
+    assert {r for r, perms in ROLE_PERMISSIONS.items() if P.MEMBER_MANAGE in perms} == {"admin", "owner"}

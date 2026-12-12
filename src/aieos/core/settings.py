@@ -49,6 +49,8 @@ class Settings(BaseSettings):
     # Web dashboard (/ui): public OIDC client for the authorization-code + PKCE flow. Without a client id
     # the dashboard offers only pasting a token (development).
     oidc_ui_client_id: str | None = None
+    # With Amazon Cognito: the API creates invited users in this pool (cognito-idp:AdminCreateUser).
+    cognito_user_pool_id: str | None = None
     oidc_ui_scopes: str = "openid profile email"
     oidc_ui_audience: str | None = None  # sent as `audience` to IdPs that need it (e.g. Auth0)
     oidc_ui_extra_origins: str = ""  # comma-separated, e.g. a token endpoint on another host
