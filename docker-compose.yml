@@ -133,6 +133,8 @@ services:
       S3_FORCE_PATH_STYLE: "true"
       S3_ACCESS_KEY_ID: ${S3_ACCESS_KEY_ID}
       S3_SECRET_ACCESS_KEY: ${S3_SECRET_ACCESS_KEY}
+      NOTIFY_BACKEND: log                 # notification emails go to this worker's log
+      PUBLIC_URL: http://127.0.0.1:8000
     volumes: *worker-volumes
     read_only: true
     tmpfs: [/tmp]

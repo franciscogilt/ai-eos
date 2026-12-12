@@ -119,6 +119,27 @@ class TemporalSettings(BaseSettings):
     temporal_tls: bool = False
 
 
+class NotificationSettings(BaseSettings):
+    """Email notifications, sent by the gateway worker. "log" writes them to the log (local)."""
+
+    model_config = SettingsConfigDict(env_file=".env", extra="ignore", frozen=True)
+
+    notify_backend: Literal["none", "log", "ses"] = "none"
+    notify_from: str | None = None  # a verified SES sender identity
+    public_url: str | None = None  # where the dashboard is served, for links in the emails
+    notify_max_attempts: int = Field(default=5, ge=1, le=20)
+
+    @model_validator(mode="after")
+    def _check(self) -> NotificationSettings:
+        if self.notify_backend == "ses" and not (self.notify_from and "@" in self.notify_from):
+            raise ValueError("NOTIFY_FROM (a verified sender address) is required with NOTIFY_BACKEND=ses")
+        if self.public_url is not None and not self.public_url.startswith(
+            ("https://", "http://127.0.0.1", "http://localhost")
+        ):
+            raise ValueError("PUBLIC_URL must be https (or a local address)")
+        return self
+
+
 class SandboxSettings(BaseSettings):
     """Code-execution sandboxes. `docker` for local development and CI; `fargate` on AWS (one ECS task per
     sandbox, see sandbox/fargate.py)."""

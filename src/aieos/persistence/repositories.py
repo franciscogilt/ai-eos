@@ -266,6 +266,37 @@ async def create_repository(
     return _repository(row)
 
 
+# ---------------------------------------------------------------------------- notifications (outbox)
+NOTIFICATION_KINDS = frozenset({"approval_requested", "budget_warning", "budget_exhausted"})
+
+
+async def enqueue_notification(
+    conn: AsyncConnection,
+    *,
+    org_id: UUID,
+    kind: str,
+    workflow_id: UUID | None,
+    dedupe_key: str,
+    payload: dict[str, Any],
+) -> None:
+    """Queue an email in the caller's transaction (delivered by the gateway worker's sender).
+
+    The payload must hold platform-written facts only, never agent-written text. The workflow's
+    title is added here. A second event with the same dedupe key is ignored."""
+    if kind not in NOTIFICATION_KINDS:
+        raise ValueError(f"unknown notification kind {kind!r}")
+    await conn.execute(
+        text(
+            """INSERT INTO notifications (org_id, kind, workflow_id, dedupe_key, payload)
+               VALUES (:org, :kind, :wf, :key,
+                       CAST(:payload AS jsonb)
+                       || jsonb_build_object('workflow_title', (SELECT title FROM workflows WHERE id = :wf)))
+               ON CONFLICT (org_id, kind, dedupe_key) DO NOTHING"""
+        ),
+        {"org": org_id, "kind": kind, "wf": workflow_id, "key": dedupe_key, "payload": json.dumps(payload)},
+    )
+
+
 # ---------------------------------------------------------------------------- audit
 async def record_audit(
     conn: AsyncConnection,
