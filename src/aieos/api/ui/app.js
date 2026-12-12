@@ -84,6 +84,7 @@ async function api(path, options = {}) {
   }
   if (response.status === 204) return null;
   const data = await response.json().catch(() => ({}));
+  if (response.status === 403) throw new Error("No tienes permiso para hacer esto. Pide a un administrador de la organización.");
   if (!response.ok) throw new Error(data?.error?.message || `HTTP ${response.status}`);
   return data;
 }
@@ -392,7 +393,7 @@ async function costsView(days = 30) {
 async function newWorkflowView() {
   const projects = await api(orgPath("/projects"));
   if (!projects.length) {
-    return render(el("h1", {}, "Nuevo flujo"), el("p", { class: "muted" }, "Esta organización no tiene proyectos todavía (aieos-admin)."));
+    return render(el("h1", {}, "Nuevo flujo"), el("p", { class: "muted" }, "Esta organización no tiene proyectos todavía. ", el("a", { href: "#/projects" }, "Crea uno"), "."));
   }
   const key = `ui-${crypto.randomUUID()}`;  // one per form: a retried submit cannot start a second workflow
   const project = el("select", { required: true }, projects.map((p) => el("option", { value: p.id }, p.name)));
@@ -408,7 +409,7 @@ async function newWorkflowView() {
     const repos = await api(orgPath(`/projects/${project.value}/repositories`));
     repository.replaceChildren(...repos.map((r) => el("option", { value: r.id }, r.full_name)));
     submit.disabled = repos.length === 0;
-    message.textContent = repos.length ? "" : "Este proyecto no tiene repositorios registrados.";
+    message.replaceChildren(...(repos.length ? [] : ["Este proyecto no tiene repositorios registrados. ", el("a", { href: `#/p/${project.value}` }, "Registra uno"), "."]));
   }
   project.addEventListener("change", () => loadRepositories().catch(fail));
 
@@ -450,6 +451,112 @@ async function newWorkflowView() {
   await loadRepositories();
 }
 
+function formMessage() {
+  return el("p", { class: "error" });
+}
+
+function slugify(text) {
+  return text.toLowerCase().normalize("NFD").replace(/[\u0300-\u036f]/g, "").replace(/[^a-z0-9]+/g, "-").replace(/^-+|-+$/g, "").slice(0, 40);
+}
+
+function newProjectForm(after) {
+  const name = el("input", { required: true, maxlength: 200, placeholder: "Plataforma web" });
+  const slug = el("input", { required: true, maxlength: 40, pattern: "[a-z0-9][a-z0-9-]*", placeholder: "plataforma-web" });
+  let slugTouched = false;
+  slug.addEventListener("input", () => { slugTouched = true; });
+  name.addEventListener("input", () => { if (!slugTouched) slug.value = slugify(name.value); });
+  const message = formMessage();
+  const submit = el("button", { class: "primary", type: "submit" }, "Crear proyecto");
+  return el(
+    "form",
+    {
+      class: "stack panel",
+      onsubmit: async (event) => {
+        event.preventDefault();
+        submit.disabled = true;
+        try {
+          const created = await api(orgPath("/projects"), { method: "POST", body: { name: name.value.trim(), slug: slug.value.trim() } });
+          await after(created.id);
+        } catch (e) {
+          message.textContent = e.message;
+          submit.disabled = false;
+        }
+      },
+    },
+    el("h2", {}, "Nuevo proyecto"),
+    el("label", {}, "Nombre", name),
+    el("label", {}, "Identificador", el("span", { class: "muted small" }, "Minúsculas, números y guiones."), slug),
+    el("div", { class: "row" }, submit),
+    message,
+  );
+}
+
+function newRepositoryForm(projectId, after) {
+  const fullName = el("input", { required: true, placeholder: "mi-org/mi-repo", pattern: "[A-Za-z0-9-]+/[A-Za-z0-9._-]+" });
+  const repoId = el("input", { required: true, type: "number", min: "1", step: "1" });
+  const installation = el("input", { required: true, type: "number", min: "1", step: "1" });
+  const branch = el("input", { required: true, value: "main", maxlength: 200 });
+  const message = formMessage();
+  const submit = el("button", { class: "primary", type: "submit" }, "Registrar repositorio");
+  return el(
+    "form",
+    {
+      class: "stack panel",
+      onsubmit: async (event) => {
+        event.preventDefault();
+        const [owner_login, name] = fullName.value.trim().split("/");
+        submit.disabled = true;
+        try {
+          await api(orgPath(`/projects/${projectId}/repositories`), {
+            method: "POST",
+            body: {
+              owner_login,
+              name,
+              external_id: Number(repoId.value),
+              github_installation_id: Number(installation.value),
+              default_branch: branch.value.trim(),
+            },
+          });
+          await after();
+        } catch (e) {
+          message.textContent = e.message;
+          submit.disabled = false;
+        }
+      },
+    },
+    el("h2", {}, "Registrar repositorio"),
+    el("p", { class: "muted small" }, "La GitHub App de AI-EOS debe estar instalada en el repositorio."),
+    el("label", {}, "Repositorio", fullName),
+    el("label", {}, "ID del repositorio en GitHub",
+      el("span", { class: "muted small" }, "Es el campo \"id\" de https://api.github.com/repos/<dueño>/<repo> (para un repositorio privado: gh api repos/<dueño>/<repo> --jq .id)."), repoId),
+    el("label", {}, "ID de la instalación de la GitHub App",
+      el("span", { class: "muted small" }, "El número al final de la URL al configurar la app: github.com/settings/installations/<id>."), installation),
+    el("label", {}, "Rama principal", branch),
+    el("div", { class: "row" }, submit),
+    message,
+  );
+}
+
+async function projectsView() {
+  const projects = await api(orgPath("/projects"));
+  render(
+    el("h1", {}, "Proyectos"),
+    table(["Proyecto", "Identificador", "Creado"], projects.map((p) => [el("a", { href: `#/p/${p.id}` }, p.name), p.slug, when(p.created_at)])),
+    newProjectForm((id) => { location.hash = `#/p/${id}`; }),
+  );
+}
+
+async function projectView(id) {
+  const [project, repos] = await Promise.all([api(orgPath(`/projects/${id}`)), api(orgPath(`/projects/${id}/repositories`))]);
+  render(
+    el("p", { class: "small" }, el("a", { href: "#/projects" }, "← Proyectos")),
+    el("h1", {}, project.name),
+    el("h2", {}, "Repositorios"),
+    table(["Repositorio", "Rama principal", "Estado", "Registrado"], repos.map((r) => [r.full_name, r.default_branch, status(r.status), when(r.created_at)])),
+    newRepositoryForm(id, () => projectView(id)),
+  );
+}
+
 // ---------------------------------------------------------------- router
 async function route() {
   try {
@@ -463,6 +570,9 @@ async function route() {
     if (hash === "#/approvals") return await approvalsView();
     if (hash === "#/costs") return await costsView();
     if (hash === "#/new") return await newWorkflowView();
+    if (hash === "#/projects") return await projectsView();
+    const project = hash.match(/^#\/p\/([0-9a-f-]{36})$/);
+    if (project) return await projectView(project[1]);
     return await workflowsView();
   } catch (e) {
     fail(e);

@@ -111,7 +111,8 @@ User CLI: `AIEOS_API_URL`, `AIEOS_TOKEN`, `AIEOS_ORG` in the environment, then
 
 ### Web dashboard
 
-`/ui/` serves a small static page (no build step, no third-party code) to start workflows, follow them,
+`/ui/` serves a small static page (no build step, no third-party code) to create projects, register
+repositories, start workflows, follow them,
 answer the Requirements agent's blocking questions, approve or reject pending steps and review costs. Sign-in is OIDC authorization code with PKCE in the browser:
 register a **public** client at your identity provider with redirect URI `https://<api-host>/ui/` and set
 `OIDC_UI_CLIENT_ID` (optionally `OIDC_UI_SCOPES`, `OIDC_UI_AUDIENCE`, and `OIDC_UI_EXTRA_ORIGINS` when the

@@ -53,3 +53,4 @@ form.stack input, form.stack select { width: 100%; }
 .alerts { border-left: 3px solid var(--warn); }
 .alerts ul { margin: .25rem 0 0; padding-left: 1rem; }
 .alerts li { margin: .25rem 0; }
+form.stack.panel { margin-top: 1.5rem; }
